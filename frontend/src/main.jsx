@@ -830,7 +830,7 @@ function FixedAssetsPage({ data, role, onSubmit }) {
   };
 
   return <section className="page-content fixed-assets-content">
-    <PortalHeader title="Fixed asset register" description="Capitalised assets, straight-line depreciation, net book value, and disposals; separate from store stock valuation" actions={<><a className="secondary-button" href="/export_fixed_assets_csv">Export register</a><a className="secondary-button" href="/export_depreciation_csv">Depreciation CSV</a></>} />
+    <PortalHeader title="Fixed asset register" description="Capitalised assets, straight-line depreciation, net book value, disposals, and custody-driven capitalisation" actions={<><a className="secondary-button" href="/export_fixed_assets_csv">Export register</a><a className="secondary-button" href="/export_depreciation_csv">Depreciation CSV</a></>} />
     <div className="metric-grid">
       <Metric icon={BriefcaseBusiness} color="blue" label="Active assets" value={data.summary?.active_count ?? 0} detail={`${data.summary?.disposed_count ?? 0} disposed / written off`} />
       <Metric icon={CircleDollarSign} color="green" label="Acquisition cost" value={currency.format(Number(data.summary?.total_cost ?? 0))} detail="Active register only" />
@@ -875,7 +875,7 @@ function FixedAssetsPage({ data, role, onSubmit }) {
       <DataTable headers={['Asset', 'Category / status', 'Acquisition', 'Cost / NBV', 'Depreciation', 'Location / custodian', 'Actions']}>
         {assets.length ? assets.map((asset) => <tr key={asset.id}>
           <td><strong>{asset.name}</strong><small>{asset.asset_tag} · {asset.serial_number || '—'}</small></td>
-          <td>{asset.category}<small>{asset.subcategory || '—'} · {asset.department || 'Unassigned department'}</small><Status value={asset.status} /></td>
+          <td>{asset.category}<small>{asset.subcategory || '—'} · {asset.department || 'Unassigned department'}</small><Status value={asset.status} />{!asset.is_capitalized && <small className="rejection-note">De-capitalised / returned to store</small>}{asset.is_capitalized && <small>{asset.asset_tracking_id ? `Capitalised from issue #${asset.asset_tracking_id}` : 'Capitalised manually'}</small>}</td>
           <td>{formatDate(asset.acquisition_date)}<small>Qty {asset.quantity}</small></td>
           <td>Cost: {currency.format(Number(asset.acquisition_cost))}<br/><strong>NBV: {currency.format(Number(asset.net_book_value))}</strong></td>
           <td>Accum: {currency.format(Number(asset.accumulated_depreciation))}<br/><small>{currency.format(Number(asset.monthly_depreciation))}/month · {asset.useful_life_months} months</small></td>

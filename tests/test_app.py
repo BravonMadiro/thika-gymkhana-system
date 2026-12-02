@@ -1651,6 +1651,170 @@ class SQLiteApplicationTests(unittest.TestCase):
             self.assertEqual(receivable.status, 'PARTIALLY_SETTLED')
             self.assertEqual(len(receivable.settlements), 1)
 
+    def test_asset_issue_capitalises_and_return_decapitalises(self):
+        with self.app.app_context():
+            department = app_module.Department(name='Phase 3C Department')
+            item = app_module.InventoryItem(
+                name='Phase 3C Laptop',
+                current_stock=2,
+                unit_cost='300.00',
+                is_consumable=False
+            )
+            app_module.db.session.add_all([department, item])
+            app_module.db.session.commit()
+            department_id = department.id
+            item_id = item.id
+
+        issued = self.client.post('/assets/transfer', data={
+            'item_id': item_id,
+            'department_id': department_id,
+            'quantity': 1,
+            'borrower_name': 'Phase 3C Custodian'
+        })
+        self.assertEqual(issued.status_code, 302)
+        with self.app.app_context():
+            tracking = app_module.AssetTracking.query.one()
+            asset = app_module.FixedAsset.query.one()
+            self.assertEqual(asset.asset_tracking_id, tracking.id)
+            self.assertTrue(asset.is_capitalized)
+            self.assertEqual(asset.status, 'IN_USE')
+            self.assertEqual(
+                Decimal(str(asset.acquisition_cost)), Decimal('300.00')
+            )
+            self.assertEqual(asset.acquisition_date, date.today())
+            self.assertEqual(asset.net_book_value, Decimal('300.00'))
+            tracking_id = tracking.id
+            fixed_asset_id = asset.id
+
+        api = self.client.get('/api/portal/fixed-assets').get_json()
+        self.assertEqual(api['summary']['active_count'], 1)
+        self.assertEqual(
+            Decimal(api['summary']['total_nbv']), Decimal('300.00')
+        )
+
+        with self.client.session_transaction() as session:
+            session['user'] = 'approver'
+            session['role'] = 'admin'
+        returned = self.client.post(
+            f'/assets/return/{tracking_id}',
+            data={'condition': 'GOOD', 'inspection_notes': 'Returned in good order'}
+        )
+        self.assertEqual(returned.status_code, 302)
+        with self.app.app_context():
+            asset = app_module.db.session.get(
+                app_module.FixedAsset, fixed_asset_id
+            )
+            tracking = app_module.db.session.get(
+                app_module.AssetTracking, tracking_id
+            )
+            self.assertEqual(tracking.status, 'RETURNED_GOOD')
+            self.assertEqual(asset.status, 'IN_STORE')
+            self.assertFalse(asset.is_capitalized)
+            self.assertIsNotNone(asset.decapitalized_at)
+            self.assertEqual(asset.net_book_value, Decimal('0.00'))
+            self.assertEqual(
+                app_module.db.session.get(
+                    app_module.InventoryItem, item_id
+                ).current_stock,
+                2
+            )
+
+    def test_asset_loss_recovery_uses_net_book_value(self):
+        with self.app.app_context():
+            department = app_module.Department(name='Phase 3C Loss')
+            item = app_module.InventoryItem(
+                name='Phase 3C Machine',
+                current_stock=2,
+                unit_cost='1000.00',
+                is_consumable=False
+            )
+            app_module.db.session.add_all([department, item])
+            app_module.db.session.commit()
+            department_id = department.id
+            item_id = item.id
+
+        issued = self.client.post('/assets/transfer', data={
+            'item_id': item_id,
+            'department_id': department_id,
+            'quantity': 1,
+            'borrower_name': 'Loss Custodian'
+        })
+        self.assertEqual(issued.status_code, 302)
+        with self.app.app_context():
+            tracking = app_module.AssetTracking.query.one()
+            asset = app_module.FixedAsset.query.one()
+            asset.acquisition_date = date.today() - timedelta(days=365)
+            asset.useful_life_months = 12
+            asset.accumulated_depreciation = Decimal('200.00')
+            app_module.db.session.commit()
+            tracking_id = tracking.id
+            fixed_asset_id = asset.id
+
+        with self.client.session_transaction() as session:
+            session['user'] = 'approver'
+            session['role'] = 'admin'
+        returned = self.client.post(f'/assets/return/{tracking_id}', data={
+            'condition': 'DAMAGED_LOST',
+            'inspection_notes': 'Machine lost in transit'
+        })
+        self.assertEqual(returned.status_code, 302)
+        with self.app.app_context():
+            asset = app_module.db.session.get(
+                app_module.FixedAsset, fixed_asset_id
+            )
+            self.assertEqual(asset.status, 'LOST')
+            self.assertFalse(asset.is_capitalized)
+            self.assertEqual(
+                Decimal(str(asset.recovery_basis)), Decimal('800.00')
+            )
+
+        with self.client.session_transaction() as session:
+            session['user'] = 'admin'
+            session['role'] = 'admin'
+        recovery = self.client.post(f'/assets/recovery/{tracking_id}')
+        self.assertEqual(recovery.status_code, 302)
+        with self.app.app_context():
+            receivable = app_module.RecoveryReceivable.query.one()
+            self.assertEqual(receivable.basis, 'NBV')
+            self.assertEqual(receivable.fixed_asset_id, fixed_asset_id)
+            self.assertEqual(
+                Decimal(str(receivable.amount)), Decimal('800.00')
+            )
+
+    def test_active_custody_is_backfilled_into_fixed_assets(self):
+        with self.app.app_context():
+            department = app_module.Department(name='Phase 3C Backfill')
+            item = app_module.InventoryItem(
+                name='Phase 3C Backfill Asset',
+                current_stock=1,
+                unit_cost='500.00',
+                is_consumable=False
+            )
+            app_module.db.session.add_all([department, item])
+            app_module.db.session.commit()
+            tracking = app_module.AssetTracking(
+                item_id=item.id,
+                department_id=department.id,
+                quantity=1,
+                borrower_name='Existing Custodian',
+                status='OUT',
+                unit_cost_at_issue=Decimal('500.00')
+            )
+            app_module.db.session.add(tracking)
+            app_module.db.session.commit()
+            tracking_id = tracking.id
+
+            app_module.init_db()
+            asset = app_module.FixedAsset.query.filter_by(
+                asset_tracking_id=tracking_id
+            ).one()
+            self.assertEqual(asset.status, 'IN_USE')
+            self.assertTrue(asset.is_capitalized)
+            self.assertEqual(
+                Decimal(str(asset.acquisition_cost)), Decimal('500.00')
+            )
+            self.assertEqual(asset.created_by, 'system-backfill')
+
     def test_invoice_route_completes_bill_creation_and_receipt_flow(self):
         response = self.client.post(
             '/create_bill',

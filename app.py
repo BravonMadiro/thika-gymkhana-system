@@ -739,6 +739,16 @@ def init_db():
                     'CREATE UNIQUE INDEX IF NOT EXISTS uq_attendance_date_staff '
                     'ON attendance (date, staff_id)'
                 )
+            connection.exec_driver_sql(
+                'CREATE UNIQUE INDEX IF NOT EXISTS uq_fixed_asset_tracking '
+                'ON fixed_assets (asset_tracking_id) '
+                'WHERE asset_tracking_id IS NOT NULL'
+            )
+            connection.exec_driver_sql(
+                'CREATE UNIQUE INDEX IF NOT EXISTS uq_fixed_asset_transfer_item '
+                'ON fixed_assets (transfer_item_id) '
+                'WHERE transfer_item_id IS NOT NULL'
+            )
         # Phase 1 backfill: give legacy records a usable cost/value snapshot and
         # move date. Historical balances are left null because they cannot be
         # reconstructed reliably from the old quantity-only ledger.
@@ -891,6 +901,79 @@ def init_db():
                         notes='Legacy recovery settlement migrated',
                         recorded_by=expense.fulfilled_by or expense.logged_by
                     ))
+            # Capitalise durable assets already placed in service before
+            # automatic capitalisation was introduced.
+            existing_tags = {
+                asset.asset_tag for asset in FixedAsset.query.all()
+            }
+            fixed_asset_tracking_ids = {
+                asset.asset_tracking_id
+                for asset in FixedAsset.query.filter(
+                    FixedAsset.asset_tracking_id.isnot(None)
+                ).all()
+            }
+            tag_sequence = 1
+            for tracking in AssetTracking.query.filter_by(status='OUT').all():
+                if tracking.id in fixed_asset_tracking_ids:
+                    continue
+                item = tracking.item
+                if not item:
+                    continue
+                cost = (
+                    Decimal(str(tracking.unit_cost_at_issue))
+                    if tracking.unit_cost_at_issue is not None
+                    else item_unit_cost(item)
+                )
+                if cost is None or not cost.is_finite() or cost <= 0:
+                    continue
+                total_cost = (cost * tracking.quantity).quantize(
+                    Decimal('0.01'), rounding=ROUND_HALF_UP
+                )
+                if (
+                    total_cost <= 0
+                    or total_cost < FIXED_ASSET_CAPITALIZATION_THRESHOLD
+                ):
+                    continue
+                while f"FA{tag_sequence:05d}" in existing_tags:
+                    tag_sequence += 1
+                asset_tag = f"FA{tag_sequence:05d}"
+                existing_tags.add(asset_tag)
+                category = (
+                    item.category
+                    if item.category in FIXED_ASSET_CATEGORIES else 'Other'
+                )
+                transfer_line = TransferItem.query.filter_by(
+                    asset_tracking_id=tracking.id
+                ).first()
+                db.session.add(FixedAsset(
+                    asset_tag=asset_tag,
+                    name=item.name,
+                    category=category,
+                    subcategory=item.subcategory,
+                    inventory_item_id=item.id,
+                    department_id=tracking.department_id,
+                    custodian=tracking.borrower_name,
+                    acquisition_date=(
+                        tracking.borrowed_at.date()
+                        if tracking.borrowed_at else datetime.now().date()
+                    ),
+                    acquisition_cost=total_cost,
+                    quantity=tracking.quantity,
+                    salvage_value=Decimal('0.00'),
+                    useful_life_months=FIXED_ASSET_DEFAULT_LIVES.get(
+                        category, 60
+                    ),
+                    depreciation_method='STRAIGHT_LINE',
+                    accumulated_depreciation=Decimal('0.00'),
+                    status='IN_USE',
+                    is_capitalized=True,
+                    capitalized_at=tracking.borrowed_at or datetime.utcnow(),
+                    asset_tracking_id=tracking.id,
+                    transfer_item_id=(
+                        transfer_line.id if transfer_line else None
+                    ),
+                    created_by='system-backfill'
+                ))
             db.session.commit()
         except SQLAlchemyError:
             db.session.rollback()
@@ -4499,6 +4582,8 @@ def dispose_fixed_asset(asset_id):
     asset.gain_loss_on_disposal = (proceeds - net_book_value).quantize(
         Decimal('0.01'), rounding=ROUND_HALF_UP
     )
+    asset.is_capitalized = False
+    asset.decapitalized_at = datetime.utcnow()
     db.session.commit()
     flash(
         f"Fixed asset {asset.asset_tag} marked {disposal_type.lower()} with "
