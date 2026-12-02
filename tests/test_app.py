@@ -1815,6 +1815,349 @@ class SQLiteApplicationTests(unittest.TestCase):
             )
             self.assertEqual(asset.created_by, 'system-backfill')
 
+    def test_decimal_quantities_and_purchase_unit_conversion(self):
+        created = self.client.post('/inventory/add', data={
+            'name': 'Phase 3D Liquid',
+            'category': 'Housekeeping',
+            'subcategory': 'Cleaning Supplies',
+            'unit_of_measure': 'Litres',
+            'purchase_unit': 'Box',
+            'units_per_purchase_unit': '12',
+            'current_stock': '2.500',
+            'reorder_level': '1.250',
+            'unit_cost': '5.00',
+            'is_consumable': 'true'
+        })
+        self.assertEqual(created.status_code, 302)
+        with self.app.app_context():
+            item = app_module.InventoryItem.query.one()
+            item_id = item.id
+            self.assertEqual(item.current_stock, Decimal('2.500'))
+            self.assertEqual(item.reorder_level, Decimal('1.250'))
+            self.assertEqual(item.purchase_unit, 'Box')
+            self.assertEqual(
+                item.units_per_purchase_unit, Decimal('12.000')
+            )
+
+        inventory = self.client.get('/api/inventory').get_json()
+        item_payload = next(
+            row for row in inventory['items'] if row['id'] == item_id
+        )
+        self.assertEqual(item_payload['current_stock'], 2.5)
+        self.assertEqual(item_payload['purchase_unit'], 'Box')
+        self.assertEqual(item_payload['units_per_purchase_unit'], 12.0)
+
+        received = self.client.post('/inventory/receive', data={
+            'item_id': item_id,
+            'quantity': '2',
+            'quantity_uom': 'purchase',
+            'unit_cost': '5.00',
+            'reference': 'UOM-RECEIPT-1'
+        })
+        self.assertEqual(received.status_code, 302)
+        with self.app.app_context():
+            item = app_module.db.session.get(app_module.InventoryItem, item_id)
+            self.assertEqual(item.current_stock, Decimal('26.500'))
+            movement = app_module.StockMovement.query.filter_by(
+                reference='UOM-RECEIPT-1'
+            ).one()
+            self.assertEqual(movement.quantity, Decimal('24.000'))
+            self.assertEqual(movement.balance_after, Decimal('26.500'))
+
+        adjusted = self.client.post('/inventory/adjust', data={
+            'item_id': item_id,
+            'counted_stock': '26.25',
+            'reason_code': 'COUNT_CORRECTION',
+            'reason': 'Fractional physical count'
+        })
+        self.assertEqual(adjusted.status_code, 302)
+        with self.app.app_context():
+            item = app_module.db.session.get(app_module.InventoryItem, item_id)
+            self.assertEqual(item.current_stock, Decimal('26.250'))
+
+        with self.app.app_context():
+            department = app_module.Department(name='Phase 3D Store')
+            app_module.db.session.add(department)
+            app_module.db.session.commit()
+            department_id = department.id
+        requested = self.client.post('/store/request', data={
+            'item_id': item_id,
+            'department_id': department_id,
+            'quantity': '1.500',
+            'requester_name': 'Fractional Requester'
+        })
+        self.assertEqual(requested.status_code, 302)
+        with self.app.app_context():
+            requisition_id = app_module.StoreRequisition.query.one().id
+        with self.client.session_transaction() as session:
+            session['user'] = 'approver'
+            session['role'] = 'admin'
+        issued = self.client.post(f'/store/approve-issue/{requisition_id}')
+        self.assertEqual(issued.status_code, 302)
+        with self.app.app_context():
+            requisition = app_module.db.session.get(
+                app_module.StoreRequisition, requisition_id
+            )
+            item = app_module.db.session.get(app_module.InventoryItem, item_id)
+            self.assertEqual(requisition.quantity, Decimal('1.500'))
+            self.assertEqual(item.current_stock, Decimal('24.750'))
+
+    def test_decimal_durable_issue_and_return(self):
+        with self.app.app_context():
+            department = app_module.Department(name='Phase 3D Assets')
+            item = app_module.InventoryItem(
+                name='Phase 3D Cable',
+                current_stock=Decimal('2.500'),
+                unit_cost='100.00',
+                is_consumable=False
+            )
+            app_module.db.session.add_all([department, item])
+            app_module.db.session.commit()
+            department_id = department.id
+            item_id = item.id
+
+        issued = self.client.post('/assets/transfer', data={
+            'item_id': item_id,
+            'department_id': department_id,
+            'quantity': '1.250',
+            'borrower_name': 'Decimal Custodian'
+        })
+        self.assertEqual(issued.status_code, 302)
+        with self.app.app_context():
+            tracking = app_module.AssetTracking.query.one()
+            asset = app_module.FixedAsset.query.one()
+            self.assertEqual(tracking.quantity, Decimal('1.250'))
+            self.assertEqual(asset.quantity, Decimal('1.250'))
+            self.assertEqual(
+                Decimal(str(asset.acquisition_cost)), Decimal('125.00')
+            )
+            self.assertEqual(
+                app_module.db.session.get(
+                    app_module.InventoryItem, item_id
+                ).current_stock,
+                Decimal('1.250')
+            )
+            tracking_id = tracking.id
+
+        with self.client.session_transaction() as session:
+            session['user'] = 'approver'
+            session['role'] = 'admin'
+        returned = self.client.post(f'/assets/return/{tracking_id}', data={
+            'condition': 'GOOD',
+            'inspection_notes': 'Fractional return'
+        })
+        self.assertEqual(returned.status_code, 302)
+        with self.app.app_context():
+            self.assertEqual(
+                app_module.db.session.get(
+                    app_module.InventoryItem, item_id
+                ).current_stock,
+                Decimal('2.500')
+            )
+
+    def test_phase4_locations_reorder_and_item_deactivation(self):
+        supplier_response = self.client.post('/suppliers/add', data={
+            'name': 'Phase 4 Supplier',
+            'payment_terms_days': '15'
+        })
+        self.assertEqual(supplier_response.status_code, 302)
+        with self.app.app_context():
+            supplier = app_module.Supplier.query.one()
+            supplier_id = supplier.id
+            self.assertEqual(supplier.payment_terms_days, 15)
+
+        location_response = self.client.post('/inventory/locations/add', data={
+            'name': 'Phase 4 Store'
+        })
+        self.assertEqual(location_response.status_code, 302)
+        with self.app.app_context():
+            location = app_module.InventoryLocation.query.filter_by(
+                name='Phase 4 Store'
+            ).one()
+            location_id = location.id
+
+        created = self.client.post('/inventory/add', data={
+            'name': 'Phase 4 Low Stock Item',
+            'category': 'Housekeeping',
+            'subcategory': 'Cleaning Supplies',
+            'unit_of_measure': 'Units',
+            'purchase_unit': 'Box',
+            'units_per_purchase_unit': '10',
+            'current_stock': '1',
+            'reorder_level': '5',
+            'unit_cost': '100.00',
+            'is_consumable': 'true',
+            'preferred_supplier_id': supplier_id,
+            'location_id': location_id
+        })
+        self.assertEqual(created.status_code, 302)
+        with self.app.app_context():
+            item = app_module.InventoryItem.query.one()
+            item_id = item.id
+            self.assertEqual(item.preferred_supplier_id, supplier_id)
+            self.assertEqual(item.location_id, location_id)
+
+        locations_api = self.client.get('/api/portal/locations').get_json()
+        location_row = next(
+            row for row in locations_api['locations']
+            if row['id'] == location_id
+        )
+        self.assertEqual(location_row['total_units'], 1.0)
+        self.assertEqual(location_row['items'][0]['name'], 'Phase 4 Low Stock Item')
+
+        annex_response = self.client.post('/inventory/locations/add', data={
+            'name': 'Phase 4 Annex'
+        })
+        self.assertEqual(annex_response.status_code, 302)
+        with self.app.app_context():
+            annex_id = app_module.InventoryLocation.query.filter_by(
+                name='Phase 4 Annex'
+            ).one().id
+        moved = self.client.post(f'/inventory/{item_id}/location', data={
+            'location_id': annex_id
+        })
+        self.assertEqual(moved.status_code, 302)
+        locations_api = self.client.get('/api/portal/locations').get_json()
+        old_row = next(
+            row for row in locations_api['locations']
+            if row['id'] == location_id
+        )
+        new_row = next(
+            row for row in locations_api['locations']
+            if row['id'] == annex_id
+        )
+        self.assertEqual(old_row['total_units'], 0.0)
+        self.assertEqual(new_row['total_units'], 1.0)
+        with self.app.app_context():
+            item = app_module.db.session.get(app_module.InventoryItem, item_id)
+            self.assertEqual(item.location_id, annex_id)
+            self.assertEqual(item.current_stock, Decimal('1.000'))
+
+        reorder = self.client.get('/api/portal/reorder-worklist').get_json()
+        self.assertEqual(len(reorder['items']), 1)
+        self.assertEqual(reorder['items'][0]['preferred_supplier'], 'Phase 4 Supplier')
+        self.assertAlmostEqual(reorder['items'][0]['suggested_quantity'], 9.0)
+        self.assertEqual(
+            Decimal(reorder['items'][0]['estimated_value']), Decimal('900.00')
+        )
+
+        created_lpo = self.client.post('/reorder/create_lpo', data={
+            'item_ids[]': [str(item_id)],
+            'supplier_id': supplier_id,
+            'caretaker_name': 'Phase 4 Buyer'
+        })
+        self.assertEqual(created_lpo.status_code, 302)
+        with self.app.app_context():
+            expense = app_module.Expense.query.one()
+            self.assertEqual(expense.doc_type, 'LPO')
+            self.assertEqual(expense.status, 'Pending Approval')
+            self.assertEqual(expense.supplier_id, supplier_id)
+            self.assertEqual(
+                Decimal(expense.estimated_amount), Decimal('900.00')
+            )
+            self.assertEqual(len(expense.lines), 1)
+            self.assertEqual(
+                expense.lines[0].quantity_ordered, Decimal('9.000')
+            )
+            self.assertEqual(expense.lines[0].inventory_item_id, item_id)
+            self.assertEqual(
+                expense.due_date,
+                (date.today() + timedelta(days=15)).isoformat()
+            )
+
+        toggled = self.client.post(f'/inventory/{item_id}/toggle')
+        self.assertEqual(toggled.status_code, 302)
+        with self.app.app_context():
+            item = app_module.db.session.get(app_module.InventoryItem, item_id)
+            self.assertFalse(item.is_active)
+        reorder = self.client.get('/api/portal/reorder-worklist').get_json()
+        self.assertEqual(reorder['items'], [])
+
+        with self.app.app_context():
+            department = app_module.Department(name='Phase 4 Department')
+            app_module.db.session.add(department)
+            app_module.db.session.commit()
+            department_id = department.id
+        blocked = self.client.post('/store/request', data={
+            'item_id': item_id,
+            'department_id': department_id,
+            'quantity': '1',
+            'requester_name': 'Inactive Requester'
+        })
+        self.assertEqual(blocked.status_code, 302)
+        with self.app.app_context():
+            self.assertEqual(app_module.StoreRequisition.query.count(), 0)
+
+    def test_phase4_ap_aging_and_supplier_terms(self):
+        supplier_response = self.client.post('/suppliers/add', data={
+            'name': 'Phase 4 AP Supplier',
+            'payment_terms_days': '45'
+        })
+        self.assertEqual(supplier_response.status_code, 302)
+        with self.app.app_context():
+            supplier_id = app_module.Supplier.query.one().id
+            item = app_module.InventoryItem(
+                name='Phase 4 AP Item',
+                category='Housekeeping',
+                subcategory='Cleaning Supplies',
+                current_stock=0,
+                unit_cost='250.00',
+                is_consumable=True
+            )
+            app_module.db.session.add(item)
+            app_module.db.session.commit()
+            item_id = item.id
+
+        created = self.client.post('/create_expense_order', data={
+            'doc_type': 'LPO',
+            'caretaker_name': 'Phase 4 AP Buyer',
+            'supplier_id': supplier_id,
+            'line_description[]': ['AP test item'],
+            'line_item_id[]': [str(item_id)],
+            'line_quantity[]': ['2'],
+            'line_unit_cost[]': ['250.00'],
+            'line_category[]': ['Housekeeping']
+        })
+        self.assertEqual(created.status_code, 302)
+        with self.app.app_context():
+            expense = app_module.Expense.query.one()
+            expense_id = expense.id
+            self.assertEqual(
+                expense.due_date,
+                (date.today() + timedelta(days=45)).isoformat()
+            )
+            self.assertEqual(expense.invoice_date, date.today().isoformat())
+
+        with self.client.session_transaction() as session:
+            session['user'] = 'approver'
+            session['role'] = 'admin'
+        self.client.post(f'/approve_expense/{expense_id}')
+
+        analytics = self.client.get(
+            '/api/portal/procurement-analytics'
+        ).get_json()
+        ap = analytics['ap_aging']
+        self.assertEqual(Decimal(ap['total']), Decimal('500.00'))
+        self.assertEqual(len(ap['rows']), 1)
+        self.assertEqual(ap['rows'][0]['id'], expense_id)
+        self.assertEqual(ap['rows'][0]['bucket'], 'current')
+
+        with self.app.app_context():
+            expense = app_module.db.session.get(app_module.Expense, expense_id)
+            expense.due_date = (
+                date.today() - timedelta(days=45)
+            ).isoformat()
+            app_module.db.session.commit()
+        analytics = self.client.get(
+            '/api/portal/procurement-analytics'
+        ).get_json()
+        ap = analytics['ap_aging']
+        self.assertEqual(ap['rows'][0]['bucket'], '31_60')
+        self.assertEqual(Decimal(ap['overdue_total']), Decimal('500.00'))
+        csv_response = self.client.get('/export_ap_aging_csv')
+        self.assertEqual(csv_response.status_code, 200)
+        self.assertIn(expense_id, csv_response.get_data(as_text=True))
+
     def test_invoice_route_completes_bill_creation_and_receipt_flow(self):
         response = self.client.post(
             '/create_bill',

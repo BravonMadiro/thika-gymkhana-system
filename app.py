@@ -65,11 +65,38 @@ def item_unit_cost(item):
         return None
     return cost if cost.is_finite() else None
 
+def parse_quantity(value, allow_zero=False):
+    try:
+        quantity = Decimal(str(value)).quantize(
+            Decimal('0.001'), rounding=ROUND_HALF_UP
+        )
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    if not quantity.is_finite() or quantity < 0:
+        return None
+    if quantity == 0 and not allow_zero:
+        return None
+    return quantity
+
+def item_purchase_factor(item):
+    try:
+        factor = Decimal(str(item.units_per_purchase_unit or 1))
+    except (InvalidOperation, TypeError, ValueError):
+        return Decimal('1')
+    return factor if factor.is_finite() and factor > 0 else Decimal('1')
+
+def quantity_to_base(quantity, item, uom='base'):
+    if str(uom or 'base').lower() == 'purchase':
+        return (quantity * item_purchase_factor(item)).quantize(
+            Decimal('0.001'), rounding=ROUND_HALF_UP
+        )
+    return quantity
+
 def movement_value(quantity, unit_cost):
     if unit_cost is None:
         return None
     return (
-        Decimal(quantity) * Decimal(str(unit_cost))
+        Decimal(str(quantity)) * Decimal(str(unit_cost))
     ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
 
 def inventory_item_value(item):
@@ -78,7 +105,7 @@ def inventory_item_value(item):
 def record_stock_movement(
     item, movement_type, quantity, reference, unit_cost=None,
     balance_after=None, department_id=None, reason_code=None,
-    expense_id=None, goods_receipt_id=None
+    expense_id=None, goods_receipt_id=None, location_id=None
 ):
     """Write one valued stock-ledger line with a cost snapshot and balance."""
     movement = StockMovement(
@@ -90,6 +117,7 @@ def record_stock_movement(
         balance_after=balance_after,
         reference=reference,
         department_id=department_id,
+        location_id=location_id or (item.location_id if item else None),
         reason_code=reason_code,
         expense_id=expense_id,
         goods_receipt_id=goods_receipt_id,
@@ -136,6 +164,8 @@ class Expense(db.Model):
     estimated_amount = db.Column(db.String(32), nullable=False, default='0.00')
     actual_amount = db.Column(db.String(32), nullable=False, default='0.00')
     invoice_ref = db.Column(db.String(50), nullable=False, default='Pending')
+    invoice_date = db.Column(db.String(30), nullable=True)
+    due_date = db.Column(db.String(30), nullable=True)
     receipt_file = db.Column(db.String(255), nullable=False, default='N/A')
     receipt_note = db.Column(db.Text, nullable=True)
     status = db.Column(db.String(30), nullable=False, default='Pending Purchase')
@@ -190,6 +220,7 @@ class Supplier(db.Model):
     is_active = db.Column(
         db.Boolean, nullable=False, default=True, server_default=db.true()
     )
+    payment_terms_days = db.Column(db.Integer, nullable=False, default=30)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
 class ExpenseLine(db.Model):
@@ -202,11 +233,11 @@ class ExpenseLine(db.Model):
     )
     description = db.Column(db.String(500), nullable=False)
     category = db.Column(db.String(60), nullable=False, default='Services & Other')
-    quantity_ordered = db.Column(db.Integer, nullable=False, default=1)
+    quantity_ordered = db.Column(db.Numeric(14, 3), nullable=False, default=1)
     unit_cost = db.Column(db.Numeric(12, 2), nullable=False, default=0)
     line_total = db.Column(db.Numeric(16, 2), nullable=False, default=0)
-    quantity_received = db.Column(db.Integer, nullable=False, default=0)
-    quantity_rejected = db.Column(db.Integer, nullable=False, default=0)
+    quantity_received = db.Column(db.Numeric(14, 3), nullable=False, default=0)
+    quantity_rejected = db.Column(db.Numeric(14, 3), nullable=False, default=0)
 
     expense = db.relationship('Expense', back_populates='lines')
     inventory_item = db.relationship('InventoryItem')
@@ -241,8 +272,8 @@ class GoodsReceiptLine(db.Model):
     inventory_item_id = db.Column(
         db.Integer, db.ForeignKey('inventory_items.id'), nullable=True
     )
-    quantity_received = db.Column(db.Integer, nullable=False, default=0)
-    quantity_rejected = db.Column(db.Integer, nullable=False, default=0)
+    quantity_received = db.Column(db.Numeric(14, 3), nullable=False, default=0)
+    quantity_rejected = db.Column(db.Numeric(14, 3), nullable=False, default=0)
     unit_cost = db.Column(db.Numeric(12, 2), nullable=False, default=0)
     price_variance = db.Column(db.Numeric(16, 2), nullable=False, default=0)
     variance_reason = db.Column(db.String(500), nullable=True)
@@ -275,10 +306,10 @@ class TransferItem(db.Model):
     item_id = db.Column(db.Integer, db.ForeignKey('inventory_items.id'), nullable=True)
     asset_tracking_id = db.Column(db.Integer, db.ForeignKey('asset_tracking.id'), nullable=True)
     name = db.Column(db.String(150), nullable=False)
-    sent = db.Column(db.Integer, nullable=False, default=1)
-    returned_good = db.Column(db.Integer, nullable=False, default=0)
-    damaged = db.Column(db.Integer, nullable=False, default=0)
-    missing = db.Column(db.Integer, nullable=False, default=0)
+    sent = db.Column(db.Numeric(14, 3), nullable=False, default=1)
+    returned_good = db.Column(db.Numeric(14, 3), nullable=False, default=0)
+    damaged = db.Column(db.Numeric(14, 3), nullable=False, default=0)
+    missing = db.Column(db.Numeric(14, 3), nullable=False, default=0)
     unit_cost_at_issue = db.Column(db.Numeric(10, 2), nullable=True)
 
     inventory_item = db.relationship('InventoryItem')
@@ -291,6 +322,14 @@ class Department(db.Model):
     def __repr__(self):
         return f"<Department {self.name}>"
 
+class InventoryLocation(db.Model):
+    __tablename__ = 'inventory_locations'
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(100), unique=True, nullable=False)
+    is_active = db.Column(
+        db.Boolean, nullable=False, default=True, server_default=db.true()
+    )
+
 class InventoryItem(db.Model):
     __tablename__ = 'inventory_items'
     id = db.Column(db.Integer, primary_key=True)
@@ -298,15 +337,30 @@ class InventoryItem(db.Model):
     category = db.Column(db.String(50), nullable=False, default='Consumables')
     subcategory = db.Column(db.String(60), nullable=False, default='Other')
     unit_of_measure = db.Column(db.String(30), nullable=False, default='Units')
-    current_stock = db.Column(db.Integer, nullable=False, default=0)
-    reorder_level = db.Column(db.Integer, nullable=False, default=10)
+    purchase_unit = db.Column(db.String(30), nullable=False, default='Units')
+    units_per_purchase_unit = db.Column(
+        db.Numeric(14, 3), nullable=False, default=1
+    )
+    current_stock = db.Column(db.Numeric(14, 3), nullable=False, default=0)
+    reorder_level = db.Column(db.Numeric(14, 3), nullable=False, default=10)
     unit_cost = db.Column(db.Numeric(10, 2), nullable=True)
     department_id = db.Column(db.Integer, db.ForeignKey('department.id'), nullable=True)
+    preferred_supplier_id = db.Column(
+        db.Integer, db.ForeignKey('suppliers.id'), nullable=True
+    )
+    location_id = db.Column(
+        db.Integer, db.ForeignKey('inventory_locations.id'), nullable=True
+    )
     is_consumable = db.Column(
+        db.Boolean, nullable=False, default=True, server_default=db.true()
+    )
+    is_active = db.Column(
         db.Boolean, nullable=False, default=True, server_default=db.true()
     )
 
     department = db.relationship('Department', backref='inventory_items')
+    preferred_supplier = db.relationship('Supplier')
+    location = db.relationship('InventoryLocation')
 
     def __repr__(self):
         item_type = 'Consumable' if self.is_consumable else 'Asset'
@@ -317,7 +371,10 @@ class StoreRequisition(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     item_id = db.Column(db.Integer, db.ForeignKey('inventory_items.id'), nullable=False)
     department_id = db.Column(db.Integer, db.ForeignKey('department.id'), nullable=False)
-    quantity = db.Column(db.Integer, nullable=False)
+    location_id = db.Column(
+        db.Integer, db.ForeignKey('inventory_locations.id'), nullable=True
+    )
+    quantity = db.Column(db.Numeric(14, 3), nullable=False)
     requester_name = db.Column(db.String(100), nullable=False)
     status = db.Column(db.String(30), default='PENDING')
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
@@ -331,15 +388,19 @@ class StoreRequisition(db.Model):
 
     item = db.relationship('InventoryItem')
     department = db.relationship('Department')
+    location = db.relationship('InventoryLocation')
 
 class AssetTracking(db.Model):
     __tablename__ = 'asset_tracking'
     id = db.Column(db.Integer, primary_key=True)
     item_id = db.Column(db.Integer, db.ForeignKey('inventory_items.id'), nullable=False)
     department_id = db.Column(db.Integer, db.ForeignKey('department.id'), nullable=False)
+    location_id = db.Column(
+        db.Integer, db.ForeignKey('inventory_locations.id'), nullable=True
+    )
     transfer_id = db.Column(db.String(32), db.ForeignKey('asset_transfers.id'), nullable=True)
     borrower_name = db.Column(db.String(100), nullable=False)
-    quantity = db.Column(db.Integer, nullable=False)
+    quantity = db.Column(db.Numeric(14, 3), nullable=False)
     borrowed_at = db.Column(db.DateTime, default=datetime.utcnow)
     returned_at = db.Column(db.DateTime, nullable=True)
     status = db.Column(db.String(30), default='OUT')
@@ -352,6 +413,7 @@ class AssetTracking(db.Model):
 
     item = db.relationship('InventoryItem')
     department = db.relationship('Department')
+    location = db.relationship('InventoryLocation')
     transfer = db.relationship('AssetTransfer')
 
 class StockMovement(db.Model):
@@ -359,12 +421,15 @@ class StockMovement(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     item_id = db.Column(db.Integer, db.ForeignKey('inventory_items.id'), nullable=False)
     movement_type = db.Column(db.String(20), nullable=False)
-    quantity = db.Column(db.Integer, nullable=False)
+    quantity = db.Column(db.Numeric(14, 3), nullable=False)
     unit_cost = db.Column(db.Numeric(10, 2), nullable=True)
     total_value = db.Column(db.Numeric(16, 2), nullable=True)
-    balance_after = db.Column(db.Integer, nullable=True)
+    balance_after = db.Column(db.Numeric(14, 3), nullable=True)
     reference = db.Column(db.String(100), nullable=True)
     department_id = db.Column(db.Integer, db.ForeignKey('department.id'), nullable=True)
+    location_id = db.Column(
+        db.Integer, db.ForeignKey('inventory_locations.id'), nullable=True
+    )
     reason_code = db.Column(db.String(30), nullable=True)
     expense_id = db.Column(db.String(32), db.ForeignKey('expenses.id'), nullable=True)
     goods_receipt_id = db.Column(
@@ -378,6 +443,7 @@ class StockMovement(db.Model):
     department = db.relationship('Department')
     expense = db.relationship('Expense')
     goods_receipt = db.relationship('GoodsReceipt')
+    location = db.relationship('InventoryLocation')
 
 class FixedAsset(db.Model):
     __tablename__ = 'fixed_assets'
@@ -397,7 +463,7 @@ class FixedAsset(db.Model):
     custodian = db.Column(db.String(120), nullable=True)
     acquisition_date = db.Column(db.Date, nullable=False)
     acquisition_cost = db.Column(db.Numeric(16, 2), nullable=False, default=0)
-    quantity = db.Column(db.Integer, nullable=False, default=1)
+    quantity = db.Column(db.Numeric(14, 3), nullable=False, default=1)
     salvage_value = db.Column(db.Numeric(16, 2), nullable=False, default=0)
     useful_life_months = db.Column(db.Integer, nullable=False, default=60)
     depreciation_method = db.Column(
@@ -652,7 +718,12 @@ def init_db():
         migrations = {
             'inventory_items': {
                 'is_consumable': 'BOOLEAN NOT NULL DEFAULT TRUE',
-                'subcategory': "VARCHAR(60) NOT NULL DEFAULT 'Other'"
+                'subcategory': "VARCHAR(60) NOT NULL DEFAULT 'Other'",
+                'purchase_unit': "VARCHAR(30) NOT NULL DEFAULT 'Units'",
+                'units_per_purchase_unit': 'NUMERIC(14, 3) NOT NULL DEFAULT 1',
+                'is_active': 'BOOLEAN NOT NULL DEFAULT TRUE',
+                'preferred_supplier_id': 'INTEGER',
+                'location_id': 'INTEGER'
             },
             'payment_history': {
                 'invoice_ref': 'VARCHAR(50)',
@@ -660,10 +731,14 @@ def init_db():
                 'receipt_note': 'VARCHAR(500)',
                 'variance_reason': 'VARCHAR(500)'
             },
+            'suppliers': {
+                'payment_terms_days': 'INTEGER NOT NULL DEFAULT 30'
+            },
             'store_requisitions': {
                 'submitted_by': 'VARCHAR(64)',
                 'issued_by': 'VARCHAR(64)',
                 'issued_at': 'DATETIME',
+                'location_id': 'INTEGER',
                 'unit_cost_at_issue': 'NUMERIC(10, 2)',
                 'issued_value': 'NUMERIC(16, 2)',
                 'rejected_by': 'VARCHAR(64)',
@@ -673,6 +748,7 @@ def init_db():
                 'issued_by': 'VARCHAR(64)',
                 'returned_by': 'VARCHAR(64)',
                 'transfer_id': 'VARCHAR(32)',
+                'location_id': 'INTEGER',
                 'unit_cost_at_issue': 'NUMERIC(10, 2)',
                 'recovery_expense_id': 'VARCHAR(32)'
             },
@@ -690,6 +766,8 @@ def init_db():
                 'supplier_id': 'INTEGER',
                 'department_id': 'INTEGER',
                 'receipt_status': "VARCHAR(30) NOT NULL DEFAULT 'NOT_REQUIRED'",
+                'invoice_date': 'VARCHAR(30)',
+                'due_date': 'VARCHAR(30)',
                 'approved_by': 'VARCHAR(64)',
                 'approved_at': 'VARCHAR(30)',
                 'rejected_by': 'VARCHAR(64)',
@@ -710,6 +788,7 @@ def init_db():
                 'balance_after': 'INTEGER',
                 'movement_date': 'DATETIME',
                 'reason_code': 'VARCHAR(30)',
+                'location_id': 'INTEGER',
                 'expense_id': 'VARCHAR(32)',
                 'goods_receipt_id': 'VARCHAR(32)'
             }
@@ -749,6 +828,14 @@ def init_db():
                 'ON fixed_assets (transfer_item_id) '
                 'WHERE transfer_item_id IS NOT NULL'
             )
+        default_location = InventoryLocation.query.filter_by(
+            name='Main Store'
+        ).first()
+        if not default_location:
+            default_location = InventoryLocation(name='Main Store')
+            db.session.add(default_location)
+            db.session.commit()
+
         # Phase 1 backfill: give legacy records a usable cost/value snapshot and
         # move date. Historical balances are left null because they cannot be
         # reconstructed reliably from the old quantity-only ledger.
@@ -974,6 +1061,56 @@ def init_db():
                     ),
                     created_by='system-backfill'
                 ))
+            location_id = default_location.id
+            for item in InventoryItem.query.filter(
+                InventoryItem.location_id.is_(None)
+            ).all():
+                item.location_id = location_id
+            for movement in StockMovement.query.filter(
+                StockMovement.location_id.is_(None)
+            ).all():
+                movement.location_id = (
+                    movement.item.location_id
+                    if movement.item and movement.item.location_id
+                    else location_id
+                )
+            for requisition in StoreRequisition.query.filter(
+                StoreRequisition.location_id.is_(None)
+            ).all():
+                requisition.location_id = (
+                    requisition.item.location_id
+                    if requisition.item and requisition.item.location_id
+                    else location_id
+                )
+            for tracking in AssetTracking.query.filter(
+                AssetTracking.location_id.is_(None)
+            ).all():
+                tracking.location_id = (
+                    tracking.item.location_id
+                    if tracking.item and tracking.item.location_id
+                    else location_id
+                )
+            for expense in Expense.query.filter(
+                or_(
+                    Expense.invoice_date.is_(None),
+                    Expense.due_date.is_(None)
+                )
+            ).all():
+                invoice_date = datetime.now().date()
+                try:
+                    invoice_date = datetime.strptime(
+                        (expense.date_created or '')[:10], '%Y-%m-%d'
+                    ).date()
+                except ValueError:
+                    pass
+                terms = (
+                    expense.supplier.payment_terms_days
+                    if expense.supplier else 30
+                )
+                expense.invoice_date = invoice_date.isoformat()
+                expense.due_date = (
+                    invoice_date + timedelta(days=max(terms or 30, 0))
+                ).isoformat()
             db.session.commit()
         except SQLAlchemyError:
             db.session.rollback()
@@ -1343,10 +1480,20 @@ def serialize_expense(expense, payments=None):
             'item': line.inventory_item.name if line.inventory_item else None,
             'description': line.description,
             'category': line.category,
-            'quantity_ordered': line.quantity_ordered,
-            'quantity_received': line.quantity_received,
-            'quantity_rejected': line.quantity_rejected,
-            'outstanding': outstanding,
+            'unit_of_measure': (
+                line.inventory_item.unit_of_measure if line.inventory_item else None
+            ),
+            'purchase_unit': (
+                line.inventory_item.purchase_unit if line.inventory_item else None
+            ),
+            'units_per_purchase_unit': (
+                float(line.inventory_item.units_per_purchase_unit)
+                if line.inventory_item else 1
+            ),
+            'quantity_ordered': float(line.quantity_ordered),
+            'quantity_received': float(line.quantity_received),
+            'quantity_rejected': float(line.quantity_rejected),
+            'outstanding': float(outstanding),
             'unit_cost': str(line.unit_cost),
             'line_total': str(line.line_total),
             'received_value': str(received_value),
@@ -1366,8 +1513,8 @@ def serialize_expense(expense, payments=None):
                     receipt_line.expense_line.description
                     if receipt_line.expense_line else ''
                 ),
-                'quantity_received': receipt_line.quantity_received,
-                'quantity_rejected': receipt_line.quantity_rejected,
+                'quantity_received': float(receipt_line.quantity_received),
+                'quantity_rejected': float(receipt_line.quantity_rejected),
                 'unit_cost': str(receipt_line.unit_cost),
                 'price_variance': str(receipt_line.price_variance),
                 'variance_reason': receipt_line.variance_reason
@@ -1456,7 +1603,7 @@ def serialize_fixed_asset(asset):
             asset.acquisition_date.isoformat() if asset.acquisition_date else None
         ),
         'acquisition_cost': str(asset.acquisition_cost),
-        'quantity': asset.quantity,
+        'quantity': float(asset.quantity),
         'salvage_value': str(asset.salvage_value),
         'useful_life_months': asset.useful_life_months,
         'depreciation_method': asset.depreciation_method,
@@ -2106,7 +2253,7 @@ def clear_operational_data():
         return redirect(url_for('admin_panel'))
 
     summary = ", ".join(deleted_counts) or "no operational records were present"
-    flash(f"Operational data cleared successfully: {summary}. User accounts, service pricing, suppliers, and departments were retained.", "success")
+    flash(f"Operational data cleared successfully: {summary}. User accounts, service pricing, suppliers, store locations, and departments were retained.", "success")
     return redirect(url_for('admin_panel'))
 
 @app.route('/admin/import_legacy_bill', methods=['POST'])
@@ -2240,9 +2387,9 @@ def api_bootstrap():
             'pending_requisitions': StoreRequisition.query.filter_by(
                 status='PENDING'
             ).count(),
-            'active_assets': db.session.query(
+            'active_assets': float(db.session.query(
                 db.func.coalesce(db.func.sum(AssetTracking.quantity), 0)
-            ).filter_by(status='OUT').scalar(),
+            ).filter_by(status='OUT').scalar() or 0),
         },
         'staff_count': Staff.query.count(),
         'services': [{
@@ -2314,7 +2461,7 @@ def api_inventory():
                 consumable_value += value
             else:
                 durable_value += value
-        if item.current_stock <= item.reorder_level:
+        if item.is_active and item.current_stock <= item.reorder_level:
             low_stock_count += 1
             if value is not None:
                 low_stock_value += value
@@ -2334,12 +2481,22 @@ def api_inventory():
             'category': item.category,
             'subcategory': item.subcategory,
             'unit_of_measure': item.unit_of_measure,
-            'current_stock': item.current_stock,
-            'reorder_level': item.reorder_level,
+            'purchase_unit': item.purchase_unit,
+            'units_per_purchase_unit': float(item.units_per_purchase_unit),
+            'current_stock': float(item.current_stock),
+            'reorder_level': float(item.reorder_level),
             'unit_cost': str(cost) if cost is not None else None,
             'stock_value': str(value) if value is not None else None,
             'is_consumable': item.is_consumable,
-            'department': item.department.name if item.department else None
+            'is_active': item.is_active,
+            'department': item.department.name if item.department else None,
+            'department_id': item.department_id,
+            'preferred_supplier_id': item.preferred_supplier_id,
+            'preferred_supplier': (
+                item.preferred_supplier.name if item.preferred_supplier else None
+            ),
+            'location_id': item.location_id,
+            'location': item.location.name if item.location else None
         })
 
     pending_requisition_value = Decimal('0.00')
@@ -2361,7 +2518,10 @@ def api_inventory():
             'id': requisition.id,
             'item': requisition.item.name,
             'department': requisition.department.name,
-            'quantity': requisition.quantity,
+            'location': (
+                requisition.location.name if requisition.location else None
+            ),
+            'quantity': float(requisition.quantity),
             'unit_of_measure': requisition.item.unit_of_measure,
             'requester': requisition.requester_name,
             'status': requisition.status,
@@ -2379,13 +2539,17 @@ def api_inventory():
             'id': movement.id,
             'item': movement.item.name,
             'movement_type': movement.movement_type,
-            'quantity': movement.quantity,
+            'quantity': float(movement.quantity),
             'unit_cost': str(movement.unit_cost) if movement.unit_cost is not None else None,
             'total_value': str(movement.total_value) if movement.total_value is not None else None,
-            'balance_after': movement.balance_after,
+            'balance_after': (
+                float(movement.balance_after)
+                if movement.balance_after is not None else None
+            ),
             'reference': movement.reference,
             'reason_code': movement.reason_code,
             'department': movement.department.name if movement.department else None,
+            'location': movement.location.name if movement.location else None,
             'created_at': movement_date.isoformat() if movement_date else None
         })
 
@@ -2406,8 +2570,12 @@ def api_inventory():
             'source': 'transfer' if tracking.transfer_id else 'direct',
             'item': tracking.item.name,
             'department': tracking.department.name,
+            'location': (
+                tracking.location.name if tracking.location
+                else (tracking.item.location.name if tracking.item.location else None)
+            ),
             'borrower': tracking.borrower_name,
-            'quantity': tracking.quantity,
+            'quantity': float(tracking.quantity),
             'unit_of_measure': tracking.item.unit_of_measure,
             'unit_cost': str(cost) if cost is not None else None,
             'value': str(value) if value is not None else None,
@@ -2446,8 +2614,12 @@ def api_inventory():
                     transfer.department.name if transfer.department
                     else transfer.destination
                 ),
+                'location': (
+                    inventory_item.location.name
+                    if inventory_item.location else None
+                ),
                 'borrower': transfer.custodian,
-                'quantity': remaining,
+                'quantity': float(remaining),
                 'unit_of_measure': inventory_item.unit_of_measure,
                 'unit_cost': str(cost) if cost is not None else None,
                 'value': str(value) if value is not None else None,
@@ -2490,7 +2662,7 @@ def api_inventory():
         consumption_by_department.append({
             'department': name,
             'movements': count,
-            'quantity': int(quantity or 0),
+            'quantity': float(quantity or 0),
             'value': str(row_value)
         })
 
@@ -2516,7 +2688,7 @@ def api_inventory():
                 {
                     'category': bucket['category'],
                     'items': bucket['items'],
-                    'quantity': bucket['quantity'],
+                    'quantity': float(bucket['quantity']),
                     'value': str(bucket['value'])
                 }
                 for bucket in valuation_by_category.values()
@@ -2528,6 +2700,19 @@ def api_inventory():
             'id': department.id,
             'name': department.name
         } for department in departments],
+        'locations': [{
+            'id': location.id,
+            'name': location.name,
+            'is_active': location.is_active
+        } for location in InventoryLocation.query.order_by(
+            InventoryLocation.name
+        ).all()],
+        'suppliers': [{
+            'id': supplier.id,
+            'name': supplier.name,
+            'is_active': supplier.is_active,
+            'payment_terms_days': supplier.payment_terms_days
+        } for supplier in Supplier.query.order_by(Supplier.name).all()],
         'movements': movement_views,
         'requisitions': requisition_views,
         'active_assets': active_assets_views,
@@ -2537,7 +2722,7 @@ def api_inventory():
             'item': tracking.item.name,
             'department': tracking.department.name,
             'borrower': tracking.borrower_name,
-            'quantity': tracking.quantity,
+            'quantity': float(tracking.quantity),
             'status': tracking.status,
             'recovery_expense_id': tracking.recovery_expense_id,
             'recovery_receivable_id': (
@@ -2761,7 +2946,8 @@ def api_portal(section):
                     'phone': supplier.phone,
                     'email': supplier.email,
                     'address': supplier.address,
-                    'is_active': supplier.is_active
+                    'is_active': supplier.is_active,
+                    'payment_terms_days': supplier.payment_terms_days
                 } for supplier in Supplier.query.order_by(Supplier.name).all()],
                 'departments': [{
                     'id': department.id,
@@ -2774,12 +2960,15 @@ def api_portal(section):
                     'category': item.category,
                     'subcategory': item.subcategory,
                     'unit_of_measure': item.unit_of_measure,
-                    'current_stock': item.current_stock,
+                    'purchase_unit': item.purchase_unit,
+                    'units_per_purchase_unit': float(item.units_per_purchase_unit),
+                    'current_stock': float(item.current_stock),
                     'unit_cost': (
                         str(item_unit_cost(item))
                         if item_unit_cost(item) is not None else None
                     ),
-                    'is_consumable': item.is_consumable
+                    'is_consumable': item.is_consumable,
+                    'is_active': item.is_active
                 } for item in InventoryItem.query.order_by(InventoryItem.name).all()],
                 'counts': {
                     'all': len(expenses),
@@ -2926,6 +3115,78 @@ def api_portal(section):
                     spend_by_category.get('General', Decimal('0.00'))
                     + paid_total
                 )
+        ap_buckets = {
+            'current': Decimal('0.00'),
+            '1_30': Decimal('0.00'),
+            '31_60': Decimal('0.00'),
+            '61_90': Decimal('0.00'),
+            'over_90': Decimal('0.00')
+        }
+        ap_rows = []
+        ap_total = Decimal('0.00')
+        ap_overdue = Decimal('0.00')
+        today_date = datetime.now().date()
+        for expense in expenses:
+            if expense.status not in {'Pending Purchase', 'Partially Paid'}:
+                continue
+            try:
+                estimated = Decimal(expense.estimated_amount)
+                actual = Decimal(expense.actual_amount)
+            except InvalidOperation:
+                continue
+            balance = max(estimated - actual, Decimal('0.00'))
+            if balance <= 0:
+                continue
+            due_date = None
+            try:
+                if expense.due_date:
+                    due_date = datetime.strptime(
+                        expense.due_date[:10], '%Y-%m-%d'
+                    ).date()
+                elif expense.invoice_date:
+                    due_date = datetime.strptime(
+                        expense.invoice_date[:10], '%Y-%m-%d'
+                    ).date() + timedelta(days=30)
+                else:
+                    due_date = datetime.strptime(
+                        (expense.date_created or '')[:10], '%Y-%m-%d'
+                    ).date() + timedelta(days=30)
+            except ValueError:
+                due_date = today_date
+            days_overdue = (today_date - due_date).days
+            if days_overdue <= 0:
+                bucket = 'current'
+            elif days_overdue <= 30:
+                bucket = '1_30'
+            elif days_overdue <= 60:
+                bucket = '31_60'
+            elif days_overdue <= 90:
+                bucket = '61_90'
+            else:
+                bucket = 'over_90'
+            ap_buckets[bucket] += balance
+            ap_total += balance
+            if days_overdue > 0:
+                ap_overdue += balance
+            ap_rows.append({
+                'id': expense.id,
+                'doc_type': expense.doc_type,
+                'supplier': (
+                    expense.supplier.name if expense.supplier
+                    else 'Unassigned supplier'
+                ),
+                'department': (
+                    expense.department.name if expense.department
+                    else 'Unassigned department'
+                ),
+                'invoice_ref': expense.invoice_ref,
+                'invoice_date': expense.invoice_date,
+                'due_date': due_date.isoformat(),
+                'balance': str(balance),
+                'days_overdue': max(days_overdue, 0),
+                'bucket': bucket
+            })
+        ap_rows.sort(key=lambda row: row['days_overdue'], reverse=True)
         return {
             **{name: str(amount) for name, amount in totals.items()},
             'status_counts': status_counts,
@@ -2935,6 +3196,14 @@ def api_portal(section):
             'outstanding_receipt_value': str(outstanding_receipt_value),
             'price_variance_total': str(price_variance_total),
             'price_variance_records': price_variance_records,
+            'ap_aging': {
+                'buckets': {
+                    key: str(value) for key, value in ap_buckets.items()
+                },
+                'total': str(ap_total),
+                'overdue_total': str(ap_overdue),
+                'rows': ap_rows
+            },
             'spend_by_supplier': [
                 {'name': name, 'amount': str(amount)}
                 for name, amount in sorted(
@@ -2963,6 +3232,111 @@ def api_portal(section):
                 )
             ],
             'records': records
+        }
+
+    if section == 'locations':
+        locations = InventoryLocation.query.order_by(
+            InventoryLocation.name
+        ).all()
+        rows = []
+        for location in locations:
+            movements = StockMovement.query.filter_by(
+                location_id=location.id
+            ).all()
+            by_item = {}
+            for movement in movements:
+                if movement.movement_type in {'IN', 'ADJUSTMENT_IN'}:
+                    sign = 1
+                elif movement.movement_type in {'OUT', 'ADJUSTMENT_OUT'}:
+                    sign = -1
+                else:
+                    continue
+                entry = by_item.setdefault(movement.item_id, {
+                    'name': movement.item.name,
+                    'unit_of_measure': movement.item.unit_of_measure,
+                    'quantity': Decimal('0.000')
+                })
+                entry['quantity'] += sign * movement.quantity
+            item_rows = [
+                {
+                    'id': item_id,
+                    'name': data['name'],
+                    'unit_of_measure': data['unit_of_measure'],
+                    'quantity': float(data['quantity'])
+                }
+                for item_id, data in by_item.items()
+                if data['quantity'] != 0
+            ]
+            rows.append({
+                'id': location.id,
+                'name': location.name,
+                'is_active': location.is_active,
+                'item_count': len(item_rows),
+                'total_units': float(sum(
+                    (Decimal(str(row['quantity'])) for row in item_rows),
+                    Decimal('0.000')
+                )),
+                'items': item_rows
+            })
+        return {'locations': rows}
+
+    if section == 'reorder-worklist':
+        items = InventoryItem.query.filter(
+            InventoryItem.is_active.is_(True),
+            InventoryItem.current_stock <= InventoryItem.reorder_level
+        ).order_by(InventoryItem.name).all()
+        rows = []
+        total_value = Decimal('0.00')
+        for item in items:
+            suggested = max(
+                item.reorder_level * 2 - item.current_stock,
+                item.reorder_level,
+                Decimal('0.001')
+            ).quantize(Decimal('0.001'), rounding=ROUND_HALF_UP)
+            cost = item_unit_cost(item)
+            value = (
+                (cost * suggested).quantize(
+                    Decimal('0.01'), rounding=ROUND_HALF_UP
+                )
+                if cost is not None else None
+            )
+            if value is not None:
+                total_value += value
+            rows.append({
+                'id': item.id,
+                'name': item.name,
+                'category': item.category,
+                'unit_of_measure': item.unit_of_measure,
+                'current_stock': float(item.current_stock),
+                'reorder_level': float(item.reorder_level),
+                'suggested_quantity': float(suggested),
+                'unit_cost': str(cost) if cost is not None else None,
+                'estimated_value': str(value) if value is not None else None,
+                'preferred_supplier_id': item.preferred_supplier_id,
+                'preferred_supplier': (
+                    item.preferred_supplier.name
+                    if item.preferred_supplier else None
+                ),
+                'location': item.location.name if item.location else None
+            })
+        return {
+            'items': rows,
+            'summary': {
+                'count': len(rows),
+                'estimated_value': str(total_value)
+            },
+            'suppliers': [{
+                'id': supplier.id,
+                'name': supplier.name,
+                'is_active': supplier.is_active,
+                'payment_terms_days': supplier.payment_terms_days
+            } for supplier in Supplier.query.filter_by(
+                is_active=True
+            ).order_by(Supplier.name).all()],
+            'departments': [{
+                'id': department.id,
+                'name': department.name
+            } for department in Department.query.order_by(Department.name).all()]
         }
 
     if section == 'recovery-receivables':
@@ -3169,11 +3543,15 @@ def api_portal(section):
                 'category': item.category,
                 'subcategory': item.subcategory,
                 'unit_of_measure': item.unit_of_measure,
-                'current_stock': item.current_stock,
+                'purchase_unit': item.purchase_unit,
+                'units_per_purchase_unit': float(item.units_per_purchase_unit),
+                'current_stock': float(item.current_stock),
                 'unit_cost': (
                     str(item_unit_cost(item))
                     if item_unit_cost(item) is not None else None
-                )
+                ),
+                'is_active': item.is_active,
+                'location': item.location.name if item.location else None
             } for item in InventoryItem.query.filter_by(
                 is_consumable=False
             ).order_by(InventoryItem.name).all()]
@@ -3220,10 +3598,10 @@ def api_portal(section):
                     'item_id': item.item_id,
                     'asset_tracking_id': item.asset_tracking_id,
                     'name': item.name,
-                    'sent': item.sent,
-                    'returned_good': item.returned_good,
-                    'damaged': item.damaged,
-                    'missing': item.missing,
+                    'sent': float(item.sent),
+                    'returned_good': float(item.returned_good),
+                    'damaged': float(item.damaged),
+                    'missing': float(item.missing),
                     'unit_cost_at_issue': (
                         str(item.unit_cost_at_issue)
                         if item.unit_cost_at_issue is not None else None
@@ -3242,12 +3620,16 @@ def api_portal(section):
             'inventory_items': [{
                 'id': item.id,
                 'name': item.name,
-                'current_stock': item.current_stock,
+                'current_stock': float(item.current_stock),
                 'unit_of_measure': item.unit_of_measure,
+                'purchase_unit': item.purchase_unit,
+                'units_per_purchase_unit': float(item.units_per_purchase_unit),
                 'unit_cost': (
                     str(item_unit_cost(item))
                     if item_unit_cost(item) is not None else None
-                )
+                ),
+                'is_active': item.is_active,
+                'location': item.location.name if item.location else None
             } for item in InventoryItem.query.filter_by(
                 is_consumable=False
             ).order_by(InventoryItem.name).all()],
@@ -3487,17 +3869,44 @@ def add_inventory_item():
     category = request.form.get('category', 'Consumables').strip()
     subcategory = request.form.get('subcategory', 'Other').strip()
     unit_of_measure = request.form.get('unit_of_measure', 'Units').strip()
+    purchase_unit = request.form.get('purchase_unit', '').strip() or unit_of_measure
+    raw_factor = request.form.get('units_per_purchase_unit', '1').strip()
     raw_is_consumable = request.form.get('is_consumable', 'true').strip().lower()
     raw_reorder_level = request.form.get('reorder_level', '10').strip()
     raw_current_stock = request.form.get('current_stock', '0').strip()
     raw_unit_cost = request.form.get('unit_cost', '').strip()
+    preferred_supplier_id = request.form.get('preferred_supplier_id', type=int)
+    location_id = request.form.get('location_id', type=int)
 
-    try:
-        reorder_level = int(raw_reorder_level)
-        current_stock = int(raw_current_stock)
-    except ValueError:
-        flash("Enter valid whole-number stock and reorder quantities.", "error")
+    reorder_level = parse_quantity(raw_reorder_level, allow_zero=True)
+    current_stock = parse_quantity(raw_current_stock, allow_zero=True)
+    purchase_factor = parse_quantity(raw_factor or '1')
+    if (
+        reorder_level is None or current_stock is None
+        or purchase_factor is None
+    ):
+        flash("Enter valid stock and reorder quantities.", "error")
         return redirect(url_for('inventory_dashboard'))
+    preferred_supplier = (
+        db.session.get(Supplier, preferred_supplier_id)
+        if preferred_supplier_id else None
+    )
+    if preferred_supplier_id and not preferred_supplier:
+        flash("Select a valid preferred supplier.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    location = (
+        db.session.get(InventoryLocation, location_id)
+        if location_id else None
+    )
+    if location_id and not location:
+        flash("Select a valid store location.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    if not location:
+        location = InventoryLocation.query.filter_by(
+            name='Main Store'
+        ).first() or InventoryLocation.query.filter_by(
+            is_active=True
+        ).first()
 
     try:
         unit_cost = (
@@ -3519,6 +3928,8 @@ def add_inventory_item():
             and subcategory not in INVENTORY_CATEGORIES[category]
         )
         or not unit_of_measure or len(unit_of_measure) > 30
+        or not purchase_unit or len(purchase_unit) > 30
+        or purchase_factor <= 0 or purchase_factor > Decimal('1000000')
         or raw_is_consumable not in {'true', 'false'}
         or current_stock < 0 or reorder_level < 0
         or (
@@ -3544,10 +3955,14 @@ def add_inventory_item():
         category=category,
         subcategory=subcategory,
         unit_of_measure=unit_of_measure,
+        purchase_unit=purchase_unit,
+        units_per_purchase_unit=purchase_factor,
         reorder_level=reorder_level,
         current_stock=current_stock,
         unit_cost=unit_cost,
-        is_consumable=raw_is_consumable == 'true'
+        is_consumable=raw_is_consumable == 'true',
+        preferred_supplier_id=preferred_supplier.id if preferred_supplier else None,
+        location_id=location.id if location else None
     )
     db.session.add(item)
     if current_stock > 0:
@@ -3561,19 +3976,91 @@ def add_inventory_item():
     flash(f"Added '{name}' to inventory!", "success")
     return redirect(url_for('inventory_dashboard'))
 
+@app.route('/inventory/<int:item_id>/toggle', methods=['POST'])
+def toggle_inventory_item(item_id):
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+    item = db.session.get(InventoryItem, item_id)
+    if not item:
+        return "Inventory item not found.", 404
+    item.is_active = not item.is_active
+    db.session.commit()
+    flash(
+        f"'{item.name}' {'activated' if item.is_active else 'deactivated'}.",
+        "success"
+    )
+    return redirect(url_for('inventory_dashboard'))
+
+@app.route('/inventory/<int:item_id>/location', methods=['POST'])
+def set_inventory_location(item_id):
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+    item = db.session.get(InventoryItem, item_id)
+    if not item:
+        return "Inventory item not found.", 404
+    location_id = request.form.get('location_id', type=int)
+    location = db.session.get(InventoryLocation, location_id) if location_id else None
+    if not location:
+        flash("Select a valid store location.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    old_location_id = item.location_id
+    if old_location_id != location.id and item.current_stock > 0:
+        cost = item_unit_cost(item)
+        reference = f"Location move to {location.name}"[:100]
+        if old_location_id:
+            record_stock_movement(
+                item, 'ADJUSTMENT_OUT', item.current_stock, reference,
+                unit_cost=cost, balance_after=item.current_stock,
+                location_id=old_location_id
+            )
+        record_stock_movement(
+            item, 'ADJUSTMENT_IN', item.current_stock, reference,
+            unit_cost=cost, balance_after=item.current_stock,
+            location_id=location.id
+        )
+    item.location_id = location.id
+    db.session.commit()
+    flash(f"'{item.name}' moved to {location.name}.", "success")
+    return redirect(url_for('inventory_dashboard'))
+
+@app.route('/inventory/locations/add', methods=['POST'])
+def add_inventory_location():
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+    name = request.form.get('name', '').strip()
+    if not name or len(name) > 100:
+        flash("Enter a valid location name.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    existing = InventoryLocation.query.filter(
+        db.func.lower(InventoryLocation.name) == name.lower()
+    ).first()
+    if existing:
+        flash("A location with this name already exists.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    db.session.add(InventoryLocation(name=name))
+    db.session.commit()
+    flash(f"Store location '{name}' added.", "success")
+    return redirect(url_for('inventory_dashboard'))
+
 @app.route('/inventory/receive', methods=['POST'])
 def receive_inventory_stock():
     if 'user' not in session or session.get('role') != 'admin':
         return redirect(url_for('login'))
 
     item_id = request.form.get('item_id', type=int)
-    quantity = request.form.get('quantity', type=int)
+    raw_quantity = request.form.get('quantity', '').strip()
+    quantity_uom = request.form.get('quantity_uom', 'base').strip().lower()
+    quantity = parse_quantity(raw_quantity)
     reference = request.form.get('reference', '').strip()
     raw_unit_cost = request.form.get('unit_cost', '').strip()
     item = db.session.get(InventoryItem, item_id) if item_id else None
     if not item:
         flash("Select a valid inventory item.", "error")
         return redirect(url_for('inventory_dashboard'))
+    if quantity is None:
+        flash("Enter a positive quantity.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    quantity = quantity_to_base(quantity, item, quantity_uom)
 
     try:
         unit_cost = Decimal(raw_unit_cost).quantize(
@@ -3635,7 +4122,7 @@ def receive_inventory_stock():
         unit_cost=receipt_unit_cost, balance_after=new_stock
     )
     db.session.commit()
-    flash(f"Received {quantity} {item.unit_of_measure} of {item.name}.", "success")
+    flash(f"Received {quantity:.3f} {item.unit_of_measure} of {item.name}.", "success")
     return redirect(url_for('inventory_dashboard'))
 
 @app.route('/inventory/adjust', methods=['POST'])
@@ -3644,7 +4131,9 @@ def adjust_inventory_stock():
         return redirect(url_for('login'))
 
     item_id = request.form.get('item_id', type=int)
-    counted_stock = request.form.get('counted_stock', type=int)
+    counted_stock = parse_quantity(
+        request.form.get('counted_stock', ''), allow_zero=True
+    )
     reason = request.form.get('reason', '').strip()
     reason_code = request.form.get(
         'reason_code', 'COUNT_CORRECTION'
@@ -3689,7 +4178,7 @@ def adjust_inventory_stock():
     )
     db.session.commit()
     flash(
-        f"Stock adjusted by {difference:+d} {item.unit_of_measure} for {item.name}.",
+        f"Stock adjusted by {difference:+.3f} {item.unit_of_measure} for {item.name}.",
         "success"
     )
     return redirect(url_for('inventory_dashboard'))
@@ -3702,7 +4191,7 @@ def submit_requisition():
 
     item_id = request.form.get('item_id', type=int)
     department_id = request.form.get('department_id', type=int)
-    quantity = request.form.get('quantity', type=int)
+    quantity = parse_quantity(request.form.get('quantity', ''))
     requester = request.form.get('requester_name', '').strip()
 
     item = db.session.get(InventoryItem, item_id) if item_id else None
@@ -3711,6 +4200,9 @@ def submit_requisition():
         flash("Select a valid inventory item and department.", "error")
         return redirect(url_for('inventory_dashboard'))
 
+    if not item.is_active:
+        flash("This item is inactive and cannot be requisitioned.", "error")
+        return redirect(url_for('inventory_dashboard'))
     if not item.is_consumable:
         flash(
             "This is a durable asset. Use the Asset Transfer / Borrowing module instead.",
@@ -3725,6 +4217,7 @@ def submit_requisition():
     db.session.add(StoreRequisition(
         item_id=item.id,
         department_id=department.id,
+        location_id=item.location_id,
         quantity=quantity,
         requester_name=requester,
         status='PENDING',
@@ -3798,7 +4291,8 @@ def approve_and_issue_requisition(req_id):
         item, 'OUT', req.quantity, f"Requisition #{req.id}",
         unit_cost=unit_cost,
         balance_after=prior_stock - req.quantity,
-        department_id=req.department_id
+        department_id=req.department_id,
+        location_id=req.location_id
     )
     db.session.commit()
 
@@ -3843,7 +4337,7 @@ def transfer_asset():
 
     item_id = request.form.get('item_id', type=int)
     department_id = request.form.get('department_id', type=int)
-    quantity = request.form.get('quantity', type=int)
+    quantity = parse_quantity(request.form.get('quantity', ''))
     borrower = request.form.get('borrower_name', '').strip()
 
     item = db.session.get(InventoryItem, item_id) if item_id else None
@@ -3852,6 +4346,9 @@ def transfer_asset():
         flash("Select a valid inventory item and department.", "error")
         return redirect(url_for('inventory_dashboard'))
 
+    if not item.is_active:
+        flash("This item is inactive and cannot be issued.", "error")
+        return redirect(url_for('inventory_dashboard'))
     if item.is_consumable:
         flash(
             "This item is marked as a consumable. Use store requisitions instead.",
@@ -3886,6 +4383,7 @@ def transfer_asset():
     tracking = AssetTracking(
         item_id=item.id,
         department_id=department.id,
+        location_id=item.location_id,
         quantity=quantity,
         borrower_name=borrower,
         status='OUT',
@@ -3904,7 +4402,7 @@ def transfer_asset():
     db.session.commit()
 
     flash(
-        f"Asset transfer recorded: {quantity} {item.unit_of_measure} "
+        f"Asset transfer recorded: {quantity:.3f} {item.unit_of_measure} "
         f"{item.name} sent to {department.name}.",
         "success"
     )
@@ -4374,8 +4872,8 @@ def add_fixed_asset():
         flash("Acquisition date cannot be in the future.", "error")
         return redirect(url_for('fixed_assets_panel'))
 
+    quantity = parse_quantity(raw_quantity)
     try:
-        quantity = int(raw_quantity)
         useful_life_months = (
             int(raw_life) if raw_life else fixed_asset_default_life(category)
         )
@@ -4402,7 +4900,7 @@ def add_fixed_asset():
         acquisition_cost is None or not acquisition_cost.is_finite()
         or acquisition_cost <= 0
         or acquisition_cost > Decimal('999999999.99')
-        or quantity <= 0 or quantity > 1000000
+        or quantity is None or quantity <= 0 or quantity > 1000000
         or not salvage_value.is_finite() or salvage_value < 0
         or salvage_value > acquisition_cost
         or useful_life_months <= 0 or useful_life_months > 600
@@ -4696,14 +5194,20 @@ def add_supplier():
     phone = request.form.get('phone', '').strip()
     email = request.form.get('email', '').strip()
     address = request.form.get('address', '').strip()
+    raw_terms = request.form.get('payment_terms_days', '30').strip()
+    try:
+        payment_terms_days = int(raw_terms)
+    except ValueError:
+        payment_terms_days = -1
     if (
         not name or len(name) > 120
         or len(contact_person) > 120
         or len(phone) > 40
         or len(email) > 120
         or len(address) > 255
+        or payment_terms_days < 0 or payment_terms_days > 365
     ):
-        flash("Enter a valid supplier name and contact details.", "error")
+        flash("Enter a valid supplier name, terms, and contact details.", "error")
         return redirect(url_for('expenses_panel'))
     existing = Supplier.query.filter(
         db.func.lower(Supplier.name) == name.lower()
@@ -4716,7 +5220,8 @@ def add_supplier():
         contact_person=contact_person or None,
         phone=phone or None,
         email=email or None,
-        address=address or None
+        address=address or None,
+        payment_terms_days=payment_terms_days
     ))
     db.session.commit()
     flash(f"Supplier '{name}' added.", "success")
@@ -4738,7 +5243,97 @@ def toggle_supplier(supplier_id):
     )
     return redirect(url_for('expenses_panel'))
 
+@app.route('/reorder/create_lpo', methods=['POST'])
+def create_reorder_lpo():
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+    raw_item_ids = request.form.getlist('item_ids[]')
+    try:
+        item_ids = sorted({int(value) for value in raw_item_ids})
+    except ValueError:
+        flash("Select valid low-stock items.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    buyer = request.form.get('caretaker_name', '').strip()
+    supplier_id = request.form.get('supplier_id', type=int)
+    supplier = db.session.get(Supplier, supplier_id) if supplier_id else None
+    if supplier_id and (not supplier or not supplier.is_active):
+        flash("Select a valid active supplier.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    if not item_ids or not buyer or len(buyer) > 100:
+        flash("Select at least one low-stock item and a buyer.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    items = InventoryItem.query.filter(
+        InventoryItem.id.in_(item_ids),
+        InventoryItem.is_active.is_(True)
+    ).all()
+    if len(items) != len(item_ids):
+        flash("One or more selected items are no longer available.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    lines_data = []
+    total_amount = Decimal('0.00')
+    for item in items:
+        if item.current_stock > item.reorder_level:
+            flash(f"{item.name} is no longer below its reorder level.", "error")
+            return redirect(url_for('inventory_dashboard'))
+        unit_cost = item_unit_cost(item)
+        if unit_cost is None or unit_cost <= 0:
+            flash(f"Set a unit cost for {item.name} before creating an LPO.", "error")
+            return redirect(url_for('inventory_dashboard'))
+        quantity = max(
+            item.reorder_level * 2 - item.current_stock,
+            item.reorder_level,
+            Decimal('0.001')
+        ).quantize(Decimal('0.001'), rounding=ROUND_HALF_UP)
+        line_total = (unit_cost * quantity).quantize(
+            Decimal('0.01'), rounding=ROUND_HALF_UP
+        )
+        lines_data.append((item, quantity, unit_cost, line_total))
+        total_amount += line_total
+    if total_amount <= 0 or total_amount > Decimal('999999999.99'):
+        flash("The reorder LPO total is outside the supported range.", "error")
+        return redirect(url_for('inventory_dashboard'))
+
+    new_id = generate_prefixed_id('LPO')
+    invoice_date = datetime.now().date()
+    terms = supplier.payment_terms_days if supplier else 30
+    new_exp = Expense(
+        id=new_id,
+        doc_type='LPO',
+        date_created=datetime.now().strftime('%Y-%m-%d %H:%M'),
+        caretaker_name=buyer,
+        item_description=('Reorder: ' + '; '.join(
+            f"{item.name} x{quantity}" for item, quantity, _, _ in lines_data
+        ))[:2000],
+        estimated_amount=f"{total_amount:.2f}",
+        actual_amount='0.00',
+        status='Pending Approval',
+        supplier_id=supplier.id if supplier else None,
+        invoice_date=invoice_date.isoformat(),
+        due_date=(
+            invoice_date + timedelta(days=max(terms or 30, 0))
+        ).isoformat(),
+        receipt_status='PENDING',
+        logged_by=session.get('user')
+    )
+    for index, (item, quantity, unit_cost, line_total) in enumerate(
+        lines_data, start=1
+    ):
+        new_exp.lines.append(ExpenseLine(
+            line_no=index,
+            inventory_item_id=item.id,
+            description=item.name,
+            category=item.category,
+            quantity_ordered=quantity,
+            unit_cost=unit_cost,
+            line_total=line_total
+        ))
+    db.session.add(new_exp)
+    db.session.commit()
+    flash(f"Reorder LPO {new_id} created for {len(lines_data)} item(s).", "success")
+    return redirect(url_for('expenses_panel'))
+
 @app.route('/create_expense_order', methods=['POST'])
+
 def create_expense_order():
     if 'user' not in session:
         return redirect(url_for('login'))
@@ -4787,14 +5382,14 @@ def create_expense_order():
                     )
                 except ValueError:
                     inventory_item = None
-                if not inventory_item:
-                    flash("Select valid inventory items for purchase lines.", "error")
+                if not inventory_item or not inventory_item.is_active:
+                    flash("Select valid active inventory items for purchase lines.", "error")
                     return redirect(url_for('expenses_panel'))
             if not description or len(description) > 500:
                 flash("Each purchase line needs a valid description.", "error")
                 return redirect(url_for('expenses_panel'))
+            quantity = parse_quantity(quantities[index])
             try:
-                quantity = int(quantities[index])
                 unit_cost = Decimal(unit_costs[index]).quantize(
                     Decimal('0.01'), rounding=ROUND_HALF_UP
                 )
@@ -4802,7 +5397,7 @@ def create_expense_order():
                 flash("Purchase quantities and unit costs must be valid.", "error")
                 return redirect(url_for('expenses_panel'))
             if (
-                quantity <= 0 or quantity > 1000000
+                quantity is None or quantity <= 0 or quantity > 1000000
                 or not unit_cost.is_finite() or unit_cost <= 0
                 or unit_cost > Decimal('99999999.99')
             ):
@@ -4868,6 +5463,10 @@ def create_expense_order():
     requires_receipt = any(
         line['inventory_item_id'] for line in lines_data
     )
+    invoice_date = datetime.now().date()
+    payment_terms_days = (
+        supplier.payment_terms_days if supplier else 30
+    )
     new_exp = Expense(
         id=new_id,
         doc_type=stored_doc_type,
@@ -4879,6 +5478,10 @@ def create_expense_order():
         status='Pending Approval',
         supplier_id=supplier.id if supplier else None,
         department_id=department.id if department else None,
+        invoice_date=invoice_date.isoformat(),
+        due_date=(
+            invoice_date + timedelta(days=max(payment_terms_days or 30, 0))
+        ).isoformat(),
         receipt_status='PENDING' if requires_receipt else 'NOT_REQUIRED',
         logged_by=session.get('user')
     )
@@ -5021,6 +5624,7 @@ def receive_goods(exp_id):
     line_ids = request.form.getlist('line_id[]')
     quantities = request.form.getlist('quantity_received[]')
     rejected_quantities = request.form.getlist('quantity_rejected[]')
+    quantity_uoms = request.form.getlist('quantity_uom[]')
     unit_costs = request.form.getlist('unit_cost[]')
     variance_reasons = request.form.getlist('variance_reason[]')
     if (
@@ -5038,18 +5642,36 @@ def receive_goods(exp_id):
     for index, raw_line_id in enumerate(line_ids):
         try:
             line_id = int(raw_line_id)
-            received_quantity = int(quantities[index] or 0)
-            rejected_quantity = int(rejected_quantities[index] or 0)
+            received_quantity = parse_quantity(
+                quantities[index], allow_zero=True
+            )
+            rejected_quantity = parse_quantity(
+                rejected_quantities[index], allow_zero=True
+            )
             unit_cost = Decimal(unit_costs[index]).quantize(
                 Decimal('0.01'), rounding=ROUND_HALF_UP
             )
         except (InvalidOperation, ValueError):
             flash("Received quantities and unit costs must be valid.", "error")
             return redirect(url_for('expenses_panel'))
+        if received_quantity is None or rejected_quantity is None:
+            flash("Received quantities must be valid.", "error")
+            return redirect(url_for('expenses_panel'))
         line = lines_by_id.get(line_id)
         if not line or line_id in seen_line_ids:
             flash("Select valid purchase lines for this receipt.", "error")
             return redirect(url_for('expenses_panel'))
+        quantity_uom = (
+            quantity_uoms[index].strip().lower()
+            if index < len(quantity_uoms) else 'base'
+        )
+        if line.inventory_item and quantity_uom == 'purchase':
+            received_quantity = quantity_to_base(
+                received_quantity, line.inventory_item, 'purchase'
+            )
+            rejected_quantity = quantity_to_base(
+                rejected_quantity, line.inventory_item, 'purchase'
+            )
         seen_line_ids.add(line_id)
         if received_quantity < 0 or rejected_quantity < 0:
             flash("Received and rejected quantities cannot be negative.", "error")
@@ -5456,7 +6078,8 @@ def create_transfer():
         for raw_name in raw_item_names:
             item = InventoryItem.query.filter(
                 db.func.lower(InventoryItem.name) == raw_name.strip().lower(),
-                InventoryItem.is_consumable.is_(False)
+                InventoryItem.is_consumable.is_(False),
+                InventoryItem.is_active.is_(True)
             ).first()
             if not item:
                 flash(f"Unknown durable item: {raw_name}.", "error")
@@ -5466,14 +6089,14 @@ def create_transfer():
     try:
         parsed_return_date = datetime.strptime(return_date, '%Y-%m-%d').date()
         parsed_item_ids = [int(item_id) for item_id in raw_item_ids]
-        parsed_quantities = [int(qty) for qty in quantities]
+        parsed_quantities = [parse_quantity(qty) for qty in quantities]
     except ValueError:
         flash("Select valid inventory items and enter valid quantities.", "error")
         return redirect(url_for('transfers_panel'))
     if len(parsed_item_ids) != len(parsed_quantities) or any(
         item_id <= 0 for item_id in parsed_item_ids
     ) or len(parsed_item_ids) != len(set(parsed_item_ids)) or any(
-        quantity < 1 for quantity in parsed_quantities
+        quantity is None or quantity <= 0 for quantity in parsed_quantities
     ):
         flash("Choose each inventory item once and use quantities greater than zero.", "error")
         return redirect(url_for('transfers_panel'))
@@ -5501,7 +6124,8 @@ def create_transfer():
     inventory_items = {
         item.id: item for item in InventoryItem.query.filter(
             InventoryItem.id.in_(parsed_item_ids),
-            InventoryItem.is_consumable.is_(False)
+            InventoryItem.is_consumable.is_(False),
+            InventoryItem.is_active.is_(True)
         ).all()
     }
     if len(inventory_items) != len(parsed_item_ids):
@@ -5556,6 +6180,7 @@ def create_transfer():
         tracking = AssetTracking(
             item_id=item_id,
             department_id=department.id,
+            location_id=item.location_id,
             transfer_id=new_id,
             quantity=quantity,
             borrower_name=request.form.get('custodian', ''),
@@ -5689,9 +6314,16 @@ def return_transfer(transfer_id):
                 or f'damaged_{index}' not in request.form
             ):
                 raise ValueError
-            good = int(request.form.get(f'good_{index}', '0'))
-            damaged = int(request.form.get(f'damaged_{index}', '0'))
-            if good < 0 or damaged < 0 or good + damaged > item.sent:
+            good = parse_quantity(
+                request.form.get(f'good_{index}', '0'), allow_zero=True
+            )
+            damaged = parse_quantity(
+                request.form.get(f'damaged_{index}', '0'), allow_zero=True
+            )
+            if (
+                good is None or damaged is None
+                or good < 0 or damaged < 0 or good + damaged > item.sent
+            ):
                 raise ValueError
             return_values.append((item, good, damaged, item.sent - good - damaged))
     except ValueError:
@@ -6050,6 +6682,66 @@ def write_off_recovery_receivable(receivable_id):
     db.session.commit()
     flash(f"Recovery receivable {receivable.reference} written off.", "success")
     return redirect(url_for('recovery_receivables_panel'))
+
+@app.route('/export_ap_aging_csv')
+def export_ap_aging_csv():
+    if 'user' not in session:
+        return redirect(url_for('login'))
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow([
+        'Document', 'Type', 'Supplier', 'Department', 'Invoice Ref',
+        'Invoice Date', 'Due Date', 'Balance', 'Days Overdue'
+    ])
+    today_date = datetime.now().date()
+    for expense in get_expenses():
+        if expense.status not in {'Pending Purchase', 'Partially Paid'}:
+            continue
+        try:
+            balance = max(
+                Decimal(expense.estimated_amount)
+                - Decimal(expense.actual_amount),
+                Decimal('0.00')
+            )
+        except InvalidOperation:
+            continue
+        if balance <= 0:
+            continue
+        due_date = None
+        try:
+            if expense.due_date:
+                due_date = datetime.strptime(
+                    expense.due_date[:10], '%Y-%m-%d'
+                ).date()
+            elif expense.invoice_date:
+                due_date = datetime.strptime(
+                    expense.invoice_date[:10], '%Y-%m-%d'
+                ).date() + timedelta(days=30)
+        except ValueError:
+            due_date = today_date
+        due_date = due_date or today_date
+        writer.writerow([
+            spreadsheet_safe_cell(cell)
+            for cell in (
+                expense.id,
+                expense.doc_type,
+                expense.supplier.name if expense.supplier else '',
+                expense.department.name if expense.department else '',
+                expense.invoice_ref,
+                expense.invoice_date or '',
+                due_date.isoformat(),
+                f"{balance:.2f}",
+                max((today_date - due_date).days, 0)
+            )
+        ])
+    return Response(
+        output.getvalue(),
+        mimetype='text/csv',
+        headers={
+            'Content-Disposition':
+            'attachment;filename=thika_gymkhana_ap_aging.csv'
+        }
+    )
 
 @app.route('/export_recovery_receivables_csv')
 def export_recovery_receivables_csv():

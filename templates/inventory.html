@@ -30,10 +30,10 @@
                     </select>
                 </label>
                 <label class="block text-sm font-medium">Starting stock
-                    <input class="mt-1 w-full rounded border border-gray-300 p-2" type="number" name="current_stock" min="0" step="1" value="0" required>
+                    <input class="mt-1 w-full rounded border border-gray-300 p-2" type="number" name="current_stock" min="0" step="0.001" value="0" required>
                 </label>
                 <label class="block text-sm font-medium">Reorder level
-                    <input class="mt-1 w-full rounded border border-gray-300 p-2" type="number" name="reorder_level" min="0" step="1" value="10" required>
+                    <input class="mt-1 w-full rounded border border-gray-300 p-2" type="number" name="reorder_level" min="0" step="0.001" value="10" required>
                 </label>
                 <label class="block text-sm font-medium sm:col-span-2">Opening unit cost (required if starting stock is entered)
                     <input class="mt-1 w-full rounded border border-gray-300 p-2" type="number" name="unit_cost" min="0.01" step="0.01">
@@ -55,7 +55,7 @@
                 </label>
                 <div class="grid gap-3 sm:grid-cols-2">
                     <label class="block text-sm font-medium">Quantity received
-                        <input class="mt-1 w-full rounded border border-gray-300 p-2" type="number" name="quantity" min="1" step="1" required>
+                        <input class="mt-1 w-full rounded border border-gray-300 p-2" type="number" name="quantity" min="0.001" step="0.001" required>
                     </label>
                     <label class="block text-sm font-medium">Unit cost (KSh)
                         <input class="mt-1 w-full rounded border border-gray-300 p-2" type="number" name="unit_cost" min="0.01" step="0.01" required>
@@ -78,7 +78,7 @@
                     </select>
                 </label>
                 <label class="block text-sm font-medium">Physical quantity counted
-                    <input class="mt-1 w-full rounded border border-gray-300 p-2" type="number" name="counted_stock" min="0" step="1" required>
+                    <input class="mt-1 w-full rounded border border-gray-300 p-2" type="number" name="counted_stock" min="0" step="0.001" required>
                 </label>
                 <label class="block text-sm font-medium">Reason code
                     <select class="mt-1 w-full rounded border border-gray-300 p-2" name="reason_code">
@@ -112,7 +112,7 @@
                 </select>
             </label>
             <label class="block text-sm font-medium">Quantity
-                <input class="mt-1 w-full rounded border border-gray-300 p-2" type="number" name="quantity" min="1" step="1" required>
+                <input class="mt-1 w-full rounded border border-gray-300 p-2" type="number" name="quantity" min="0.001" step="0.001" required>
             </label>
             <label class="block text-sm font-medium">Requesting department
                 <select class="mt-1 w-full rounded border border-gray-300 p-2" name="department_id" required>
@@ -155,7 +155,7 @@
                 <input class="mt-1 w-full rounded border border-gray-300 p-2" type="text" name="borrower_name" maxlength="100" required>
             </label>
             <label class="block text-sm font-medium">Quantity
-                <input class="mt-1 w-full rounded border border-gray-300 p-2" type="number" name="quantity" min="1" step="1" required>
+                <input class="mt-1 w-full rounded border border-gray-300 p-2" type="number" name="quantity" min="0.001" step="0.001" required>
             </label>
             <button class="rounded bg-blue-700 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-800 sm:col-span-2 lg:col-span-4" type="submit">Record asset transfer</button>
         </form>

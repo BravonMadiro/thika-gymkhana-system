@@ -61,7 +61,7 @@
                                 <option value="{{ item.id }}">{{ item.name }} ({{ item.current_stock }} {{ item.unit_of_measure }})</option>
                                 {% endfor %}
                             </select>
-                            <input type="number" name="qty_sent[]" min="1" value="1" required placeholder="Qty" class="w-1/3 rounded-md border-gray-300 shadow-sm border p-2 text-xs">
+                            <input type="number" name="qty_sent[]" min="0.001" step="0.001" value="1" required placeholder="Qty" class="w-1/3 rounded-md border-gray-300 shadow-sm border p-2 text-xs">
                         </div>
                     </div>
                     <button type="button" onclick="addItemRow()" class="text-xs text-blue-600 font-semibold hover:underline">+ Add Another Item</button>
@@ -185,8 +185,8 @@
                                                 <div class="text-[10px] space-y-1 border-b pb-1">
                                                     <div><b>{{ item.name }}</b> (Sent: {{ item.sent }})</div>
                                                     <div class="flex gap-1">
-                                                        <input type="number" name="good_{{ loop.index0 }}" min="0" max="{{ item.sent }}" value="{{ item.returned_good }}" placeholder="Good Qty" class="border rounded p-1 w-1/2">
-                                                        <input type="number" name="damaged_{{ loop.index0 }}" min="0" max="{{ item.sent }}" value="{{ item.damaged }}" placeholder="Damaged" class="border rounded p-1 w-1/2">
+                                                        <input type="number" name="good_{{ loop.index0 }}" min="0" step="0.001" max="{{ item.sent }}" value="{{ item.returned_good }}" placeholder="Good Qty" class="border rounded p-1 w-1/2">
+                                                        <input type="number" name="damaged_{{ loop.index0 }}" min="0" step="0.001" max="{{ item.sent }}" value="{{ item.damaged }}" placeholder="Damaged" class="border rounded p-1 w-1/2">
                                                     </div>
                                                 </div>
                                                 {% endfor %}
