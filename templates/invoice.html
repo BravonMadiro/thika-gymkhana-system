@@ -6,10 +6,29 @@
     <title>{% if tx.status == 'Paid' %}Receipt{% else %}Bill{% endif %} {{ tx.id }} - Thika Gymkhana</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <style>
+        @page { size: 80mm auto; margin: 0; }
         @media print {
-            body { background: white; margin: 0; padding: 0; }
-            .no-print { display: none; }
-            .thermal-receipt { box-shadow: none; border: none; width: 100%; max-width: 100%; padding: 0; }
+            html, body {
+                background: white !important;
+                margin: 0 !important;
+                padding: 0 !important;
+                min-height: 0 !important;
+                display: block !important;
+            }
+            body * { visibility: hidden !important; }
+            .thermal-receipt, .thermal-receipt * { visibility: visible !important; }
+            .thermal-receipt {
+                position: absolute !important;
+                left: 0 !important;
+                top: 0 !important;
+                width: 80mm !important;
+                max-width: none !important;
+                margin: 0 !important;
+                padding: 3mm !important;
+                border: 0 !important;
+                box-shadow: none !important;
+            }
+            .no-print { display: none !important; }
         }
         body {
             font-family: 'Courier New', Courier, monospace;
@@ -57,8 +76,12 @@
                 <span class="font-bold text-right">{{ tx.customer_name }}</span>
             </div>
             <div class="flex justify-between bg-indigo-50 p-1.5 rounded border border-indigo-100">
-                <span class="font-bold text-indigo-900">Account / Service:</span>
+                <span class="font-bold text-indigo-900">Service:</span>
                 <span class="font-bold text-indigo-900 uppercase text-right">{{ tx.category }}</span>
+            </div>
+            <div class="flex justify-between">
+                <span class="text-gray-500">M-Pesa Account:</span>
+                <span class="font-mono font-bold text-right">{{ mpesa_account }}</span>
             </div>
             <div class="flex justify-between">
                 <span class="text-gray-500">Pax / Units:</span>

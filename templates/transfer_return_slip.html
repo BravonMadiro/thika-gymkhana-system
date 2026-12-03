@@ -31,15 +31,15 @@
             
             {% if trf.status == 'Discrepancy' %}
                 <div class="inline-block mt-2 bg-red-100 text-red-800 text-xs font-bold px-3 py-1 rounded uppercase tracking-wide">
-                    ⚠️ DISCREPANCY / SHORTAGE / DAMAGE NOTICE
+                    DISCREPANCY, SHORTAGE, OR DAMAGE NOTICE
                 </div>
             {% elif trf.status == 'Resolved & Paid' %}
                 <div class="inline-block mt-2 bg-emerald-100 text-emerald-900 text-xs font-bold px-3 py-1 rounded uppercase tracking-wide">
-                    ✅ RECONCILED & RECOVERY BILL PAID
+                    RECONCILED AND RECOVERY BILL PAID
                 </div>
             {% else %}
                 <div class="inline-block mt-2 bg-green-100 text-green-800 text-xs font-bold px-3 py-1 rounded uppercase tracking-wide">
-                    ✅ FULLY RETURNED & RECONCILED
+                    FULLY RETURNED AND RECONCILED
                 </div>
             {% endif %}
         </div>

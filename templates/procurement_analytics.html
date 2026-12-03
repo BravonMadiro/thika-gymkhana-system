@@ -45,7 +45,7 @@
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-6">
             <!-- Cost Center Breakdown -->
             <div class="bg-white p-6 rounded-lg shadow-sm border border-gray-200">
-                <h3 class="font-bold text-xs text-gray-800 uppercase tracking-wider mb-4">🏛️ Spending by Buyer / Caretaker</h3>
+                <h3 class="font-bold text-xs text-gray-800 uppercase tracking-wider mb-4">Spending by buyer and caretaker</h3>
                 <div class="space-y-3">
                     {% for center, spend in sorted_cost_centers[:5] %}
                     <div class="flex items-center justify-between p-3 bg-gray-50 rounded border border-gray-100 text-xs">
@@ -120,7 +120,7 @@
                                 {% if r.variance_type == 'Favorable Savings' %}
                                     <span class="bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded font-bold">💚 Favorable Savings</span>
                                 {% elif r.variance_type == 'Overpayment' %}
-                                    <span class="bg-amber-100 text-amber-800 px-2 py-0.5 rounded font-bold">⚠️ Overpayment</span>
+                                    <span class="bg-amber-100 text-amber-800 px-2 py-0.5 rounded font-bold">Overpayment</span>
                                 {% else %}
                                     <span class="bg-red-100 text-red-800 px-2 py-0.5 rounded font-bold">🔴 Partial Balance Due</span>
                                 {% endif %}

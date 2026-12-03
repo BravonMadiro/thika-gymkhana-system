@@ -175,7 +175,7 @@
                                         {% elif exp.status == 'Fulfilled' %}
                                             <span class="bg-green-100 text-green-800 px-2 py-0.5 rounded font-semibold">Fulfilled / Paid</span>
                                         {% elif exp.status == 'Partially Paid' %}
-                                            <span class="bg-amber-100 text-amber-800 px-2 py-0.5 rounded font-semibold">⚠️ Partially Paid</span>
+                                            <span class="bg-amber-100 text-amber-800 px-2 py-0.5 rounded font-semibold">Partially Paid</span>
                                             {% set est = exp.estimated_amount | float %}
                                             {% set act = exp.actual_amount | float %}
                                             <br><span class="text-[10px] text-red-600 font-bold">Balance Due: KSh {{ (est - act)|kes }}</span>

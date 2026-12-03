@@ -2177,6 +2177,26 @@ class SQLiteApplicationTests(unittest.TestCase):
             self.assertEqual(transaction.amount, '400.00')
             self.assertEqual(transaction.status, 'Pending')
 
+    def test_service_account_number_is_used_on_new_invoice(self):
+        with self.app.app_context():
+            service = app_module.db.session.get(
+                app_module.Service, 'Temporary Guest Fee'
+            )
+            service.account_number = 'GUEST'
+            app_module.db.session.commit()
+        response = self.client.post('/create_bill', data={
+            'category': 'Temporary Guest Fee',
+            'customer_name': 'Account Guest',
+            'pax': '1'
+        })
+        self.assertEqual(response.status_code, 302)
+        invoice = self.client.get(response.location)
+        self.assertEqual(invoice.status_code, 200)
+        self.assertIn(b'GUEST', invoice.data)
+        with self.app.app_context():
+            transaction = app_module.Transaction.query.one()
+            self.assertEqual(transaction.account_number, 'GUEST')
+
     def test_guest_bill_payment_supports_cash_and_m_pesa_only(self):
         with self.app.app_context():
             app_module.db.session.add(app_module.Transaction(

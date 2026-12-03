@@ -139,6 +139,7 @@ class Service(db.Model):
     __tablename__ = 'services'
     name = db.Column(db.String(100), primary_key=True)
     price = db.Column(db.Float, nullable=False)
+    account_number = db.Column(db.String(50), nullable=True)
 
 class Transaction(db.Model):
     __tablename__ = 'transactions'
@@ -151,6 +152,7 @@ class Transaction(db.Model):
     status = db.Column(db.String(20), nullable=False, default='Pending')
     payment_method = db.Column(db.String(30), nullable=False, default='Unpaid')
     reference = db.Column(db.String(50), nullable=False, default='Pending')
+    account_number = db.Column(db.String(50), nullable=True)
     created_by = db.Column(db.String(64), nullable=True)
     confirmed_by = db.Column(db.String(64), nullable=True)
 
@@ -734,6 +736,12 @@ def init_db():
             'suppliers': {
                 'payment_terms_days': 'INTEGER NOT NULL DEFAULT 30'
             },
+            'services': {
+                'account_number': 'VARCHAR(50)'
+            },
+            'transactions': {
+                'account_number': 'VARCHAR(50)'
+            },
             'store_requisitions': {
                 'submitted_by': 'VARCHAR(64)',
                 'issued_by': 'VARCHAR(64)',
@@ -828,6 +836,17 @@ def init_db():
                 'ON fixed_assets (transfer_item_id) '
                 'WHERE transfer_item_id IS NOT NULL'
             )
+            try:
+                connection.exec_driver_sql(
+                    'CREATE UNIQUE INDEX IF NOT EXISTS uq_service_account_number '
+                    'ON services (account_number) '
+                    "WHERE account_number IS NOT NULL AND account_number != ''"
+                )
+            except SQLAlchemyError:
+                app.logger.warning(
+                    'Service account-number index was not created because '
+                    'duplicate account numbers already exist.'
+                )
         default_location = InventoryLocation.query.filter_by(
             name='Main Store'
         ).first()
@@ -1115,16 +1134,27 @@ def init_db():
         except SQLAlchemyError:
             db.session.rollback()
             app.logger.exception("Failed to backfill inventory accounting fields")
-        # Seed default services if empty
+        # Seed default services if empty. Account numbers are used on
+        # M-Pesa payment instructions and can be changed from Service Pricing.
+        default_services = {
+            'Temporary Guest Fee': (200.0, 'GUEST'),
+            'Swimming Fee': (200.0, 'SWIM'),
+            'Sports Fee': (150.0, 'SPORTS'),
+            'Hiring Fee': (300.0, 'HIRING')
+        }
         if not Service.query.first():
-            defaults = {
-                'Temporary Guest Fee': 200.0,
-                'Swimming Fee': 200.0,
-                'Sports Fee': 150.0,
-                'Hiring Fee': 300.0
-            }
-            for name, price in defaults.items():
-                db.session.add(Service(name=name, price=price))
+            for name, (price, account_number) in default_services.items():
+                db.session.add(Service(
+                    name=name,
+                    price=price,
+                    account_number=account_number
+                ))
+            db.session.commit()
+        else:
+            for name, (_, account_number) in default_services.items():
+                service = db.session.get(Service, name)
+                if service and not service.account_number:
+                    service.account_number = account_number
             db.session.commit()
 
         # Seed initial admin if specified and user table is empty
@@ -1667,12 +1697,12 @@ def login():
                     'display_name': session['display_name'],
                     'role': user_rec.role
                 }
-            flash(f"Welcome back, {session['display_name']}!", "success")
+            flash(f"Welcome back, {session['display_name']}.", "success")
             return redirect(url_for('index'))
         else:
             if request.is_json:
                 return {'error': 'Invalid username or password.'}, 401
-            flash("❌ Invalid username or password.", "error")
+            flash("Invalid username or password.", "error")
             
     if User.query.count() == 0:
         return render_template('login.html', bootstrap_required=True)
@@ -1681,7 +1711,7 @@ def login():
 @app.route('/logout')
 def logout():
     session.clear()
-    flash("You have been logged out securely.", "success")
+    flash("You have been logged out.", "success")
     return redirect(url_for('login'))
 
 # --- MAIN POS & BILLING ROUTES ---
@@ -1954,15 +1984,16 @@ def create_bill():
             else Decimal(pax) * Decimal(str(services[category]))
         ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
     except InvalidOperation:
-        flash("❌ Bill amount must be a valid number.", "error")
+        flash("Bill amount must be a valid number.", "error")
         return redirect(url_for('index'))
     if (
         not total_amount.is_finite() or total_amount <= 0
         or total_amount > Decimal('999999999.99')
     ):
-        flash("❌ Bill amount must be between 0.01 and 999,999,999.99.", "error")
+        flash("Bill amount must be between 0.01 and 999,999,999.99.", "error")
         return redirect(url_for('index'))
 
+    service = db.session.get(Service, category)
     new_id = generate_prefixed_id('SERVICE_BILL', category)
     display_name = f"{customer_name} ({pax} Pax)" if pax > 1 else customer_name
 
@@ -1976,6 +2007,9 @@ def create_bill():
         status='Pending',
         payment_method='Unpaid',
         reference='Pending',
+        account_number=(
+            service.account_number if service and service.account_number else None
+        ),
         created_by=session.get('user'),
         confirmed_by='N/A'
     )
@@ -1990,11 +2024,17 @@ def view_invoice(tx_id):
     tx = Transaction.query.get(tx_id)
     if not tx:
         return "Bill not found", 404
+    service = db.session.get(Service, tx.category)
+    mpesa_account = (
+        tx.account_number
+        or (service.account_number if service else None)
+        or tx.id
+    )
     return render_template(
         'invoice.html',
         tx=tx,
         paybill=PAYBILL_NUMBER,
-        mpesa_account=tx.id
+        mpesa_account=mpesa_account
     )
 
 @app.route('/confirm_payment/<tx_id>', methods=['POST'])
@@ -2008,7 +2048,7 @@ def confirm_payment(tx_id):
 
     current_date_prefix = tx.date[:10]
     if tx.status != 'Pending':
-        flash(f"❌ Bill {tx_id} is not pending.", "error")
+        flash(f"Bill {tx_id} is not pending.", "error")
         return redirect(url_for('index', date=current_date_prefix))
 
     try:
@@ -2016,13 +2056,13 @@ def confirm_payment(tx_id):
     except InvalidOperation:
         bill_amount = Decimal('NaN')
     if not bill_amount.is_finite() or bill_amount <= 0:
-        flash("❌ This bill has an invalid amount and cannot be paid.", "error")
+        flash("This bill has an invalid amount and cannot be paid.", "error")
         return redirect(url_for('index', date=current_date_prefix))
 
     payment_method = request.form.get('payment_method', 'M-Pesa')
     ref_code = request.form.get('reference', '').strip().upper()
     if payment_method not in {'Cash', 'M-Pesa'}:
-        flash("❌ Choose Cash or M-Pesa.", "error")
+        flash("Choose Cash or M-Pesa.", "error")
         return redirect(url_for('index', date=current_date_prefix))
 
     if payment_method == 'Cash':
@@ -2033,13 +2073,13 @@ def confirm_payment(tx_id):
                 break
     else:
         if not ref_code or len(ref_code) != 10 or not ref_code.isalnum():
-            flash("⚠️ Valid 10-character alphanumeric M-Pesa reference required.", "error")
+            flash("Enter a 10-character alphanumeric M-Pesa reference.", "error")
             return redirect(url_for('index', date=current_date_prefix))
         existing_ref = Transaction.query.filter_by(
             status='Paid', reference=ref_code
         ).first()
         if existing_ref:
-            flash(f"🚨 Duplicate M-Pesa Code '{ref_code}' already used!", "error")
+            flash(f"M-Pesa code '{ref_code}' has already been used.", "error")
             return redirect(url_for('index', date=current_date_prefix))
 
     tx.status = 'Paid'
@@ -2055,7 +2095,7 @@ def confirm_payment(tx_id):
 @app.route('/admin')
 def admin_panel():
     if 'user' not in session or session.get('role') != 'admin':
-        flash("⚠️ Access denied.", "error")
+        flash("Access denied.", "error")
         return redirect(url_for('index'))
     if os.path.isfile(os.path.join(app.static_folder, 'react', 'assets', 'index.js')):
         return render_template('react_app.html')
@@ -2118,56 +2158,106 @@ def manage_services():
         action = request.form.get('action')
         if action == 'add':
             name = request.form.get('service_name', '').strip()
+            account_number = request.form.get('account_number', '').strip()
             raw_price = request.form.get('price', '').strip()
             try:
                 price = Decimal(raw_price)
             except InvalidOperation:
                 price = Decimal('NaN')
+            conflicting_account = (
+                Service.query.filter(
+                    db.func.lower(Service.account_number) == account_number.lower()
+                ).first()
+                if account_number else None
+            )
             if (
-                name and len(name) <= 100 and price.is_finite() and price > 0
+                name and len(name) <= 100 and len(account_number) <= 50
+                and price.is_finite() and price > 0
                 and price <= Decimal('999999999.99')
                 and not Service.query.get(name)
+                and not conflicting_account
             ):
-                db.session.add(Service(name=name, price=float(price)))
+                db.session.add(Service(
+                    name=name,
+                    price=float(price),
+                    account_number=account_number or None
+                ))
                 db.session.commit()
                 flash(f"Service '{name}' added.", "success")
+            elif conflicting_account:
+                flash(
+                    "That account number is already linked to another service.",
+                    "error"
+                )
             else:
-                flash("Enter a unique service name and a valid positive price.", "error")
+                flash(
+                    "Enter a unique service name, account number, and positive price.",
+                    "error"
+                )
         elif action == 'update':
             old_name = request.form.get('old_name', '').strip()
             new_name = request.form.get('new_name', '').strip()
+            raw_account = request.form.get('account_number')
             raw_price = request.form.get('price', '').strip()
             service = db.session.get(Service, old_name)
             try:
                 price = Decimal(raw_price)
             except InvalidOperation:
                 price = Decimal('NaN')
+            account_number = (
+                service.account_number if raw_account is None
+                else raw_account.strip()
+            ) or None
             conflicting_service = (
                 db.session.get(Service, new_name) if new_name != old_name else None
             )
+            conflicting_account = (
+                Service.query.filter(
+                    Service.name != old_name,
+                    db.func.lower(Service.account_number) == account_number.lower()
+                ).first()
+                if account_number else None
+            )
             if (
                 service and new_name and len(new_name) <= 100
-                and not conflicting_service and price.is_finite()
-                and price > 0 and price <= Decimal('999999999.99')
+                and len(account_number or '') <= 50
+                and not conflicting_service and not conflicting_account
+                and price.is_finite() and price > 0
+                and price <= Decimal('999999999.99')
             ):
                 service.name = new_name
                 service.price = float(price)
+                service.account_number = account_number
                 db.session.commit()
                 flash(f"Service '{new_name}' updated.", "success")
+            elif conflicting_account:
+                flash(
+                    "That account number is already linked to another service.",
+                    "error"
+                )
             else:
-                flash("Enter a valid service name and positive price.", "error")
+                flash(
+                    "Enter a valid service name, account number, and positive price.",
+                    "error"
+                )
         elif action == 'delete':
             name = request.form.get('service_name', '')
             srv = Service.query.get(name)
             if srv:
                 db.session.delete(srv)
                 db.session.commit()
-                flash(f"✅ Service '{name}' removed.", "success")
+                flash(f"Service '{name}' removed.", "success")
         return redirect(url_for('manage_services'))
 
     if os.path.isfile(os.path.join(app.static_folder, 'react', 'assets', 'index.js')):
         return render_template('react_app.html')
-    return render_template('manage_services.html', services=get_services(), user=session.get('user'), role=session.get('role'))
+    return render_template(
+        'manage_services.html',
+        services=get_services(),
+        service_records=Service.query.order_by(Service.name).all(),
+        user=session.get('user'),
+        role=session.get('role')
+    )
 
 @app.route('/admin/add_user', methods=['POST'])
 def add_user():
@@ -2185,7 +2275,7 @@ def add_user():
         new_u = User(username=username, name=name, password_hash=generate_password_hash(password), role=role)
         db.session.add(new_u)
         db.session.commit()
-        flash(f"User '{username}' created successfully!", "success")
+        flash(f"User '{username}' created.", "success")
     return redirect(url_for('admin_panel'))
 
 @app.route('/admin/users/<username>/delete', methods=['POST'])
@@ -2253,13 +2343,13 @@ def clear_operational_data():
         return redirect(url_for('admin_panel'))
 
     summary = ", ".join(deleted_counts) or "no operational records were present"
-    flash(f"Operational data cleared successfully: {summary}. User accounts, service pricing, suppliers, store locations, and departments were retained.", "success")
+    flash(f"Operational data cleared: {summary}. User accounts, service pricing, suppliers, store locations, and departments were retained.", "success")
     return redirect(url_for('admin_panel'))
 
 @app.route('/admin/import_legacy_bill', methods=['POST'])
 def import_legacy_bill():
     if 'user' not in session or session.get('role') != 'admin':
-        flash("⚠️ Administrator access required to import legacy bills.", "error")
+        flash("Administrator access required to import legacy bills.", "error")
         return redirect(url_for('index'))
 
     customer_name = request.form.get('customer_name', '').strip()
@@ -2270,17 +2360,17 @@ def import_legacy_bill():
     reference = request.form.get('reference', 'LEGACY').strip().upper()
 
     if not customer_name or len(customer_name) > 120 or not category or not is_valid_iso_date(historical_date):
-        flash("❌ Enter valid customer name, category, and a correct historical date (YYYY-MM-DD).", "error")
+        flash("Enter a valid customer name, category, and historical date (YYYY-MM-DD).", "error")
         return redirect(url_for('analytics'))
 
     try:
         amount = Decimal(raw_amount).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
     except InvalidOperation:
-        flash("❌ Enter a valid legacy bill amount.", "error")
+        flash("Enter a valid legacy bill amount.", "error")
         return redirect(url_for('analytics'))
 
     if not amount.is_finite() or amount <= 0 or amount > Decimal('999999999.99'):
-        flash("❌ Legacy amount must be between 0.01 and 999,999,999.99.", "error")
+        flash("Legacy amount must be between 0.01 and 999,999,999.99.", "error")
         return redirect(url_for('analytics'))
 
     new_id = generate_prefixed_id('SERVICE_BILL', category)
@@ -2302,7 +2392,7 @@ def import_legacy_bill():
 
     db.session.add(legacy_tx)
     db.session.commit()
-    flash(f"✅ Legacy bill {new_id} imported successfully for {historical_date}.", "success")
+    flash(f"Legacy bill {new_id} imported for {historical_date}.", "success")
     return redirect(url_for('analytics', date=historical_date))
 
 # --- INVENTORY ROUTES ---
@@ -2394,7 +2484,8 @@ def api_bootstrap():
         'staff_count': Staff.query.count(),
         'services': [{
             'name': service.name,
-            'price': str(service.price)
+            'price': str(service.price),
+            'account_number': service.account_number
         } for service in Service.query.order_by(Service.name.asc()).all()],
         'transactions': [{
             'id': transaction.id,
@@ -2906,7 +2997,8 @@ def api_portal(section):
             } for user in User.query.order_by(User.username).all()],
             'services': [{
                 'name': service.name,
-                'price': str(service.price)
+                'price': str(service.price),
+                'account_number': service.account_number
             } for service in Service.query.order_by(Service.name).all()]
         }
 
@@ -3973,7 +4065,7 @@ def add_inventory_item():
         )
     db.session.commit()
 
-    flash(f"Added '{name}' to inventory!", "success")
+    flash(f"Added '{name}' to inventory.", "success")
     return redirect(url_for('inventory_dashboard'))
 
 @app.route('/inventory/<int:item_id>/toggle', methods=['POST'])
@@ -6211,7 +6303,7 @@ def create_transfer():
         )
 
     db.session.commit()
-    flash(f"✅ Transfer {new_id} logged successfully.", "success")
+    flash(f"Transfer {new_id} logged.", "success")
     return redirect(url_for('transfers_panel'))
 
 @app.route('/transfer_slip/<transfer_id>')
