@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Thermal LPO - {{ exp.id }}</title>
+    <title>Thermal {{ exp.doc_type }} - {{ exp.id }}</title>
     <style>
         body {
             font-family: 'Courier New', Courier, monospace;
@@ -38,7 +38,13 @@
         .row {
             display: flex;
             justify-content: space-between;
+            gap: 8px;
             margin: 2px 0;
+        }
+        .row span:last-child {
+            text-align: right;
+            max-width: 62%;
+            overflow-wrap: anywhere;
         }
         .bold {
             font-weight: bold;
@@ -68,22 +74,24 @@
 
     <!-- Header -->
     <div class="header">
-        <div class="title">THIKA GYMKHANA CLUB</div>
-        <div>P.O. Box Thika, Kenya</div>
-        <div class="doc-type">*** OFFICIAL {{ exp.doc_type }} ***</div>
+        {% set letterhead_compact = true %}
+        {% include '_club_letterhead.html' %}
+        <div class="doc-type">*** OFFICIAL {{ 'BILL REQUISITION' if exp.doc_type == 'Bill' else 'LOCAL PURCHASE ORDER' }} ***</div>
     </div>
 
     <!-- Metadata -->
     <div class="section">
-        <div class="row"><span>LPO NO:</span><span class="bold">{{ exp.id }}</span></div>
+        <div class="row"><span>{{ 'BILL NO' if exp.doc_type == 'Bill' else 'LPO NO' }}:</span><span class="bold">{{ exp.id }}</span></div>
         <div class="row"><span>DATE:</span><span>{{ exp.date_created }}</span></div>
+        <div class="row"><span>SUPPLIER:</span><span class="bold">{{ exp.supplier.name if exp.supplier else 'Unassigned supplier' }}</span></div>
+        {% if exp.doc_type == 'Bill' %}<div class="row"><span>INVOICE REF:</span><span>{{ exp.invoice_ref if exp.invoice_ref and exp.invoice_ref != 'Pending' else 'Pending' }}</span></div>{% endif %}
         <div class="row"><span>BUYER:</span><span class="bold">{{ exp.caretaker_name }}</span></div>
         <div class="row"><span>ISSUED BY:</span><span>{{ exp.logged_by }}</span></div>
     </div>
 
     <!-- Items -->
     <div class="section">
-        <div class="bold" style="margin-bottom: 4px;">REQUESTED ITEMS:</div>
+        <div class="bold" style="margin-bottom: 4px;">{{ 'BILL ITEMS' if exp.doc_type == 'Bill' else 'REQUESTED ITEMS' }}:</div>
         {% if exp.lines %}
         {% for line in exp.lines %}
         <div class="row"><span>{{ line.quantity_ordered }}x {{ line.description }}</span><span>{{ line.line_total|kes }}</span></div>
@@ -96,14 +104,18 @@
     <!-- Financial Total -->
     <div class="section">
         <div class="row bold" style="font-size: 13px;">
-            <span>ESTIMATED MAX:</span>
+            <span>{{ 'BILL TOTAL' if exp.doc_type == 'Bill' else 'ESTIMATED MAX' }}:</span>
             <span>KSh {{ exp.estimated_amount|kes }}</span>
         </div>
     </div>
 
     <!-- Terms -->
     <div style="font-size: 10px; text-align: center; margin-top: 6px;">
+        {% if exp.doc_type == 'Bill' %}
+        Attach the supplier invoice/receipt when returning for reconciliation and payment.
+        {% else %}
         Return store tax invoice/receipt with this slip for reconciliation.
+        {% endif %}
     </div>
 
     <!-- Signatures -->

@@ -26,7 +26,7 @@
 
     <div class="slip-container bg-white w-full max-w-2xl p-4 sm:p-8 rounded-lg shadow-md border border-gray-200 text-gray-800 space-y-6">
         <div class="text-center border-b pb-4 space-y-1">
-            <h1 class="text-2xl font-extrabold uppercase tracking-wider text-emerald-900">Thika Gymkhana Club</h1>
+            {% include '_club_letterhead.html' %}
             <h2 class="text-xs font-bold text-gray-500 uppercase">Multi-Item Asset Reconciliation & Audit Report</h2>
             
             {% if trf.status == 'Discrepancy' %}

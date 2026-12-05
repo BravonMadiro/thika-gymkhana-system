@@ -6,6 +6,7 @@ import unittest
 from datetime import date, timedelta
 from decimal import Decimal
 from unittest.mock import patch
+from openpyxl import Workbook, load_workbook
 
 os.environ['DATABASE_URL'] = 'sqlite://'
 
@@ -95,6 +96,252 @@ class SQLiteApplicationTests(unittest.TestCase):
         unauthenticated_client = self.app.test_client()
         unauthenticated = unauthenticated_client.get('/api/inventory')
         self.assertEqual(unauthenticated.status_code, 401)
+
+    def test_receiving_stock_posts_to_the_selected_store(self):
+        with self.app.app_context():
+            main = app_module.InventoryLocation(name='Receive Main Store')
+            bar = app_module.InventoryLocation(name='Receive Bar Store')
+            app_module.db.session.add_all([main, bar])
+            app_module.db.session.flush()
+            item = app_module.InventoryItem(
+                name='Received Linen',
+                category='Events & Banqueting',
+                subcategory='Linen',
+                unit_of_measure='Pieces',
+                current_stock=0,
+                location_id=main.id,
+                is_consumable=False
+            )
+            app_module.db.session.add(item)
+            app_module.db.session.commit()
+            item_id, main_id, bar_id = item.id, main.id, bar.id
+        response = self.client.post('/inventory/receive', data={
+            'item_id': item_id,
+            'location_id': bar_id,
+            'quantity': '5',
+            'quantity_uom': 'base',
+            'unit_cost': '100.00',
+            'reference': 'RECEIPT-BAR-1'
+        })
+        self.assertEqual(response.status_code, 302)
+        with self.app.app_context():
+            item = app_module.db.session.get(app_module.InventoryItem, item_id)
+            self.assertEqual(item.current_stock, 5)
+            self.assertEqual(
+                app_module.inventory_location_balance(item_id, main_id), 0
+            )
+            self.assertEqual(
+                app_module.inventory_location_balance(item_id, bar_id), 5
+            )
+            movement = app_module.StockMovement.query.filter_by(
+                item_id=item_id, location_id=bar_id, movement_type='IN'
+            ).one()
+            self.assertEqual(movement.quantity, 5)
+
+    def test_transfer_api_returns_origin_locations_and_today(self):
+        with self.app.app_context():
+            app_module.db.session.add(
+                app_module.InventoryLocation(name='Transfer Origin Store')
+            )
+            app_module.db.session.commit()
+        payload = self.client.get('/api/portal/transfers').get_json()
+        self.assertIn('locations', payload)
+        self.assertIn('today', payload)
+        self.assertTrue(any(
+            location['name'] == 'Transfer Origin Store'
+            for location in payload['locations']
+        ))
+
+    def test_transfer_uses_stock_from_the_selected_origin_location(self):
+        with self.app.app_context():
+            main = app_module.InventoryLocation(name='Origin Main')
+            bar = app_module.InventoryLocation(name='Origin Bar')
+            app_module.db.session.add_all([main, bar])
+            app_module.db.session.flush()
+            item = app_module.InventoryItem(
+                name='Origin Asset',
+                category='Events & Banqueting',
+                subcategory='Tableware',
+                unit_of_measure='Pieces',
+                current_stock=10,
+                unit_cost='15.00',
+                location_id=main.id,
+                is_consumable=False
+            )
+            app_module.db.session.add(item)
+            app_module.db.session.flush()
+            with self.app.test_request_context():
+                app_module.record_stock_movement(
+                    item, 'IN', 10, 'Opening', unit_cost=15,
+                    balance_after=10, location_id=main.id
+                )
+                app_module.record_stock_movement(
+                    item, 'ADJUSTMENT_OUT', 4, 'Split', unit_cost=15,
+                    balance_after=10, location_id=main.id,
+                    reason_code='LOCATION_TRANSFER'
+                )
+                app_module.record_stock_movement(
+                    item, 'ADJUSTMENT_IN', 4, 'Split', unit_cost=15,
+                    balance_after=10, location_id=bar.id,
+                    reason_code='LOCATION_TRANSFER'
+                )
+            app_module.db.session.commit()
+            item_id, bar_id = item.id, bar.id
+        payload = self.client.get('/api/portal/transfers').get_json()
+        item_payload = next(row for row in payload['inventory_items'] if row['id'] == item_id)
+        self.assertEqual(item_payload['location_balances'][str(bar_id)], 4)
+        response = self.client.post('/create_transfer', data={
+            'item_id[]': [str(item_id)],
+            'qty_sent[]': ['3'],
+            'origin': 'Origin Bar',
+            'destination': 'Events Centre',
+            'department_id': '',
+            'requested_by': 'Events',
+            'custodian': 'Caretaker',
+            'return_date': (date.today() + timedelta(days=2)).isoformat()
+        })
+        self.assertEqual(response.status_code, 302)
+        with self.app.app_context():
+            self.assertEqual(
+                app_module.inventory_location_balance(item_id, bar_id), 1
+            )
+            transfer = app_module.AssetTransfer.query.one()
+            self.assertEqual(transfer.origin, 'Origin Bar')
+            self.assertEqual(
+                app_module.db.session.get(
+                    app_module.InventoryItem, item_id
+                ).current_stock,
+                7
+            )
+
+    def test_transfer_can_be_logged_without_a_destination_department(self):
+        with self.app.app_context():
+            location = app_module.InventoryLocation(name='No Dept Origin')
+            app_module.db.session.add(location)
+            app_module.db.session.flush()
+            item = app_module.InventoryItem(
+                name='No Dept Asset',
+                category='Events & Banqueting',
+                subcategory='Tableware',
+                unit_of_measure='Pieces',
+                current_stock=3,
+                unit_cost='25.00',
+                location_id=location.id,
+                is_consumable=False
+            )
+            app_module.db.session.add(item)
+            app_module.db.session.commit()
+            item_id = item.id
+        response = self.client.post('/create_transfer', data={
+            'item_id[]': [str(item_id)],
+            'qty_sent[]': ['1'],
+            'origin': 'No Dept Origin',
+            'destination': 'Events Centre',
+            'department_id': '',
+            'requested_by': 'Events',
+            'custodian': 'Caretaker',
+            'return_date': (date.today() + timedelta(days=2)).isoformat()
+        })
+        self.assertEqual(response.status_code, 302)
+        with self.app.app_context():
+            transfer = app_module.AssetTransfer.query.one()
+            self.assertIsNotNone(transfer.department)
+            self.assertEqual(transfer.department.name, 'General')
+            self.assertEqual(
+                app_module.db.session.get(app_module.InventoryItem, item_id).current_stock,
+                2
+            )
+
+    def test_stock_can_be_split_between_locations_and_locations_edited(self):
+        with self.app.app_context():
+            main = app_module.InventoryLocation(name='Main Test Store')
+            bar = app_module.InventoryLocation(name='Bar Test Store')
+            unused = app_module.InventoryLocation(name='Unused Test Store')
+            app_module.db.session.add_all([main, bar, unused])
+            app_module.db.session.flush()
+            item = app_module.InventoryItem(
+                name='Location Spoons',
+                category='Events & Banqueting',
+                subcategory='Tableware',
+                unit_of_measure='Pieces',
+                current_stock=10,
+                unit_cost='20.00',
+                location_id=main.id,
+                is_consumable=False
+            )
+            app_module.db.session.add(item)
+            app_module.db.session.flush()
+            with self.app.test_request_context():
+                app_module.record_stock_movement(
+                    item, 'IN', 10, 'Opening', unit_cost=20,
+                    balance_after=10, location_id=main.id
+                )
+            app_module.db.session.commit()
+            item_id, main_id, bar_id, unused_id = item.id, main.id, bar.id, unused.id
+
+        moved = self.client.post(f'/inventory/{item_id}/move-stock', data={
+            'source_location_id': main_id,
+            'destination_location_id': bar_id,
+            'quantity': '4'
+        })
+        self.assertEqual(moved.status_code, 302)
+        with self.app.app_context():
+            item = app_module.db.session.get(app_module.InventoryItem, item_id)
+            self.assertEqual(item.current_stock, 10)
+            self.assertEqual(
+                app_module.inventory_location_balance(item_id, main_id), 6
+            )
+            self.assertEqual(
+                app_module.inventory_location_balance(item_id, bar_id), 4
+            )
+
+        edited = self.client.post(f'/inventory/locations/{unused_id}/edit', data={
+            'name': 'Renamed Test Store',
+            'is_active': 'on'
+        })
+        self.assertEqual(edited.status_code, 302)
+        with self.app.app_context():
+            self.assertEqual(
+                app_module.db.session.get(
+                    app_module.InventoryLocation, unused_id
+                ).name,
+                'Renamed Test Store'
+            )
+        deleted = self.client.post(f'/inventory/locations/{unused_id}/delete')
+        self.assertEqual(deleted.status_code, 302)
+        with self.app.app_context():
+            self.assertIsNone(app_module.db.session.get(
+                app_module.InventoryLocation, unused_id
+            ))
+        blocked = self.client.post(f'/inventory/locations/{main_id}/delete')
+        self.assertEqual(blocked.status_code, 302)
+        with self.app.app_context():
+            self.assertIsNotNone(app_module.db.session.get(
+                app_module.InventoryLocation, main_id
+            ))
+
+    def test_opening_stock_can_be_recorded_without_a_unit_cost(self):
+        response = self.client.post('/inventory/add', data={
+            'name': 'Unpriced Opening Item',
+            'category': 'Housekeeping',
+            'subcategory': 'Cleaning Supplies',
+            'unit_of_measure': 'Units',
+            'is_consumable': 'true',
+            'current_stock': '5',
+            'reorder_level': '2',
+            'unit_cost': ''
+        })
+        self.assertEqual(response.status_code, 302)
+        with self.app.app_context():
+            item = app_module.InventoryItem.query.filter_by(
+                name='Unpriced Opening Item'
+            ).one()
+            self.assertEqual(item.current_stock, 5)
+            self.assertIsNone(item.unit_cost)
+            movement = app_module.StockMovement.query.filter_by(
+                item_id=item.id, reference='Initial Stock Opening'
+            ).one()
+            self.assertIsNone(movement.unit_cost)
 
     def test_inventory_category_and_subcategory_are_saved_and_validated(self):
         saved = self.client.post('/inventory/add', data={
@@ -521,6 +768,344 @@ class SQLiteApplicationTests(unittest.TestCase):
             self.assertEqual(receivable.status, 'OPEN')
             self.assertEqual(app_module.Expense.query.count(), 0)
 
+    def test_admin_can_delete_unused_item_but_not_stock_item(self):
+        with self.app.app_context():
+            unused = app_module.InventoryItem(
+                name='Unused Review Item',
+                current_stock=0,
+                unit_cost='10.00'
+            )
+            stocked = app_module.InventoryItem(
+                name='Stocked Review Item',
+                current_stock=1,
+                unit_cost='10.00'
+            )
+            app_module.db.session.add_all([unused, stocked])
+            app_module.db.session.commit()
+            unused_id = unused.id
+            stocked_id = stocked.id
+
+        deleted = self.client.post(f'/inventory/{unused_id}/delete')
+        self.assertEqual(deleted.status_code, 302)
+        blocked = self.client.post(f'/inventory/{stocked_id}/delete')
+        self.assertEqual(blocked.status_code, 302)
+        with self.app.app_context():
+            self.assertIsNone(app_module.db.session.get(
+                app_module.InventoryItem, unused_id
+            ))
+            self.assertIsNotNone(app_module.db.session.get(
+                app_module.InventoryItem, stocked_id
+            ))
+
+    def test_store_item_excel_template_preview_and_reconciliation(self):
+        page = self.client.get('/inventory/import')
+        self.assertEqual(page.status_code, 200)
+        template = self.client.get('/inventory/import/template')
+        self.assertEqual(template.status_code, 200)
+        workbook = load_workbook(io.BytesIO(template.data))
+        self.assertIn('Items', workbook.sheetnames)
+        headers = [cell.value for cell in workbook['Items'][1]]
+        self.assertIn('Item Name', headers)
+        self.assertIn('Billing Price', headers)
+
+        with self.app.app_context():
+            app_module.db.session.add(
+                app_module.InventoryLocation(name='Main Store')
+            )
+            existing = app_module.InventoryItem(
+                name='Existing Import Item',
+                category='Housekeeping',
+                subcategory='Cleaning Supplies',
+                unit_of_measure='Litres',
+                current_stock=4,
+                unit_cost='10.00',
+                is_consumable=True
+            )
+            app_module.db.session.add(existing)
+            app_module.db.session.commit()
+            existing_id = existing.id
+
+        upload = Workbook()
+        sheet = upload.active
+        sheet.title = 'Items'
+        sheet.append([
+            'Item Name', 'Category', 'Subcategory', 'Unit of Measure',
+            'Purchase Unit', 'Units per Purchase Unit', 'Opening Stock',
+            'Reorder Level', 'Unit Cost', 'Billing Price', 'Item Type',
+            'Preferred Supplier', 'Store Location', 'Department', 'Active'
+        ])
+        sheet.append([
+            'Import Spoons', 'Events & Banqueting', 'Tableware', 'Pieces',
+            'Box', 12, 10, 5, 20, 50, 'Durable asset',
+            '', 'Main Store', '', 'Yes'
+        ])
+        sheet.append([
+            'Existing Import Item', 'Housekeeping', 'Cleaning Supplies',
+            'Litres', 'Litres', 1, 99, 10, 15, '', 'Consumable',
+            '', '', '', 'Yes'
+        ])
+        buffer = io.BytesIO()
+        upload.save(buffer)
+        buffer.seek(0)
+        preview = self.client.post('/inventory/import/preview', data={
+            'file': (buffer, 'items.xlsx')
+        }, content_type='multipart/form-data')
+        self.assertEqual(preview.status_code, 200)
+        payload = preview.get_json()
+        self.assertEqual(payload['summary']['new'], 1)
+        self.assertEqual(payload['summary']['existing'], 1)
+        self.assertEqual(payload['summary']['errors'], 0)
+        new_row = next(row for row in payload['rows'] if row['name'] == 'Import Spoons')
+        existing_row = next(row for row in payload['rows'] if row['name'] == 'Existing Import Item')
+        self.assertEqual(new_row['status'], 'new')
+        self.assertEqual(existing_row['status'], 'existing')
+        self.assertTrue(any(d['field'] == 'Opening stock' for d in existing_row['differences']))
+
+        applied = self.client.post('/inventory/import/apply', json={
+            'token': payload['token'],
+            'actions': {
+                str(new_row['row']): 'create',
+                str(existing_row['row']): 'update'
+            }
+        })
+        self.assertEqual(applied.status_code, 200)
+        result = applied.get_json()
+        self.assertEqual(result['created'], 1)
+        self.assertEqual(result['updated'], 1)
+        with self.app.app_context():
+            spoons = app_module.InventoryItem.query.filter_by(name='Import Spoons').one()
+            self.assertEqual(spoons.current_stock, 10)
+            self.assertEqual(spoons.billing_price, 50)
+            self.assertFalse(spoons.is_consumable)
+            self.assertIsNotNone(app_module.StockMovement.query.filter_by(
+                item_id=spoons.id, reference='Excel import'
+            ).first())
+            existing = app_module.db.session.get(app_module.InventoryItem, existing_id)
+            self.assertEqual(existing.current_stock, 4)
+            self.assertEqual(existing.unit_cost, 15)
+
+    def test_bulk_legacy_bill_import_generates_ids_and_searches(self):
+        page = self.client.get('/admin/legacy-bills')
+        self.assertEqual(page.status_code, 200)
+        template = self.client.get('/admin/legacy-bills/template')
+        self.assertEqual(template.status_code, 200)
+        template_book = load_workbook(io.BytesIO(template.data))
+        template_headers = [cell.value for cell in template_book['Legacy Bills'][1]]
+        self.assertIn('Reference Code', template_headers)
+        self.assertNotIn('M-Pesa Account', template_headers)
+
+        upload = Workbook()
+        sheet = upload.active
+        sheet.title = 'Legacy Bills'
+        sheet.append([
+            'Customer Name', 'Historical Date', 'Service / Category',
+            'Amount', 'Payment Method', 'Reference Code', 'Guests / Pax'
+        ])
+        sheet.append([
+            'Legacy Guest A', '2024-06-15', 'Temporary Guest Fee',
+            1500, 'M-Pesa', 'REF001', 1
+        ])
+        sheet.append([
+            'Legacy Guest B', '2024-06-16', 'Swimming Fee',
+            500, 'Cash', '', 2
+        ])
+        sheet.append([
+            'Broken Row', 'not-a-date', 'Temporary Guest Fee',
+            '', 'Cash', '', 1
+        ])
+        buffer = io.BytesIO()
+        upload.save(buffer)
+        buffer.seek(0)
+        imported = self.client.post(
+            '/admin/legacy-bills/import',
+            data={'file': (buffer, 'legacy.xlsx')},
+            content_type='multipart/form-data'
+        )
+        self.assertEqual(imported.status_code, 200)
+        result = imported.get_json()
+        self.assertEqual(result['imported'], 2)
+        self.assertEqual(result['skipped'], 1)
+        with self.app.app_context():
+            bills = app_module.Transaction.query.filter_by(is_legacy=True).all()
+            self.assertEqual(len(bills), 2)
+            for bill in bills:
+                self.assertEqual(bill.status, 'Paid')
+                self.assertTrue(bill.id)
+                self.assertEqual(len(bill.lines), 1)
+            guest_a = app_module.Transaction.query.filter_by(
+                customer_name='Legacy Guest A'
+            ).one()
+            self.assertEqual(guest_a.date, '2024-06-15 00:00')
+            self.assertEqual(guest_a.amount, '1500.00')
+            self.assertEqual(guest_a.payment_method, 'M-Pesa')
+            self.assertEqual(guest_a.reference, 'REF001')
+
+        search = self.client.get('/api/portal/legacy-bills?q=Legacy Guest A')
+        self.assertEqual(search.status_code, 200)
+        payload = search.get_json()
+        self.assertEqual(payload['total'], 1)
+        self.assertEqual(payload['bills'][0]['customer_name'], 'Legacy Guest A')
+        reference_search = self.client.get('/api/portal/legacy-bills?q=REF001')
+        self.assertEqual(reference_search.get_json()['total'], 1)
+
+    def test_global_bill_search_finds_bills_by_guest_reference_and_status(self):
+        with self.app.app_context():
+            app_module.db.session.add_all([
+                app_module.Transaction(
+                    id='SEARCHA', date='2026-12-04 09:00',
+                    customer_name='Alice Search', category='Temporary Guest Fee',
+                    pax=2, guest_pax=2, amount='400.00', status='Paid',
+                    payment_method='M-Pesa', reference='MPESA123',
+                    confirmed_by='admin'
+                ),
+                app_module.Transaction(
+                    id='SEARCHB', date='2026-12-03 10:00',
+                    customer_name='Bob Search', category='Swimming Fee',
+                    pax=1, guest_pax=1, amount='200.00', status='Pending',
+                    payment_method='Unpaid', reference='Pending',
+                    confirmed_by='N/A'
+                ),
+                app_module.Transaction(
+                    id='SEARCHC', date='2026-12-04 11:00',
+                    customer_name='Carol Search', category='Hiring Fee',
+                    pax=1, guest_pax=1, amount='25000.00', status='Void',
+                    payment_method='Unpaid', reference='Pending',
+                    confirmed_by='N/A'
+                )
+            ])
+            app_module.db.session.commit()
+        page = self.client.get('/bills')
+        self.assertEqual(page.status_code, 200)
+        by_guest = self.client.get('/api/portal/bills?q=Alice').get_json()
+        self.assertEqual(by_guest['total'], 1)
+        self.assertEqual(by_guest['bills'][0]['id'], 'SEARCHA')
+        by_reference = self.client.get('/api/portal/bills?q=MPESA123').get_json()
+        self.assertEqual(by_reference['total'], 1)
+        by_status = self.client.get('/api/portal/bills?status=Pending').get_json()
+        self.assertEqual(by_status['total'], 1)
+        self.assertEqual(by_status['bills'][0]['id'], 'SEARCHB')
+        by_date = self.client.get('/api/portal/bills?date=2026-12-04').get_json()
+        self.assertEqual(by_date['total'], 2)
+
+    def test_admin_can_update_mpesa_paybill_used_on_invoices(self):
+        with self.app.app_context():
+            app_module.db.session.add(app_module.Transaction(
+                id='PAYTEST1',
+                date=date.today().strftime('%Y-%m-%d %H:%M'),
+                customer_name='Paybill Guest',
+                category='Temporary Guest Fee',
+                pax=1,
+                guest_pax=1,
+                amount='200.00',
+                status='Pending',
+                payment_method='Unpaid',
+                reference='Pending',
+                confirmed_by='N/A'
+            ))
+            app_module.db.session.commit()
+        saved = self.client.post('/admin/mpesa', data={
+            'mpesa_paybill': '654321'
+        })
+        self.assertEqual(saved.status_code, 302)
+        with self.app.app_context():
+            self.assertEqual(
+                app_module.get_setting('mpesa_paybill'), '654321'
+            )
+        invoice = self.client.get('/invoice/PAYTEST1')
+        self.assertEqual(invoice.status_code, 200)
+        invoice_text = invoice.get_data(as_text=True)
+        self.assertIn('654321', invoice_text)
+        self.assertIn('/static/gymkhana-logo.jpeg', invoice_text)
+        self.assertIn('P.O. Box 62-01000 THIKA', invoice_text)
+        self.assertIn('0795-612230', invoice_text)
+        self.assertIn('P051107398K', invoice_text)
+
+        invalid = self.client.post('/admin/mpesa', data={
+            'mpesa_paybill': 'not-a-number'
+        })
+        self.assertEqual(invalid.status_code, 302)
+        with self.app.app_context():
+            self.assertEqual(
+                app_module.get_setting('mpesa_paybill'), '654321'
+            )
+
+        with self.client.session_transaction() as session:
+            session['user'] = 'cashier'
+            session['role'] = 'cashier'
+        blocked = self.client.post('/admin/mpesa', data={
+            'mpesa_paybill': '111222'
+        })
+        self.assertEqual(blocked.status_code, 302)
+        with self.app.app_context():
+            self.assertEqual(
+                app_module.get_setting('mpesa_paybill'), '654321'
+            )
+
+    def test_admin_can_edit_item_type_and_durable_history_blocks_consumable(self):
+        with self.app.app_context():
+            item = app_module.InventoryItem(
+                name='Editable Item',
+                category='Housekeeping',
+                subcategory='Cleaning Supplies',
+                unit_of_measure='Units',
+                current_stock=0,
+                unit_cost='10.00',
+                is_consumable=True
+            )
+            app_module.db.session.add(item)
+            app_module.db.session.commit()
+            item_id = item.id
+
+        response = self.client.post(f'/inventory/{item_id}/edit', data={
+            'name': 'Editable Item',
+            'category': 'Events & Banqueting',
+            'subcategory': 'Tableware',
+            'unit_of_measure': 'Pieces',
+            'purchase_unit': 'Box',
+            'units_per_purchase_unit': '12',
+            'reorder_level': '6',
+            'unit_cost': '10.00',
+            'billing_price': '25.00',
+            'is_consumable': 'false'
+        })
+        self.assertEqual(response.status_code, 302)
+        with self.app.app_context():
+            item = app_module.db.session.get(app_module.InventoryItem, item_id)
+            self.assertFalse(item.is_consumable)
+            self.assertEqual(item.category, 'Events & Banqueting')
+            self.assertEqual(item.billing_price, 25)
+            self.assertEqual(item.units_per_purchase_unit, 12)
+            app_module.db.session.add(app_module.FixedAsset(
+                asset_tag='FAEDIT1',
+                name='Editable Item',
+                category='Events & Banqueting',
+                acquisition_date=date.today(),
+                acquisition_cost=10,
+                quantity=1,
+                useful_life_months=60,
+                status='IN_USE',
+                inventory_item_id=item_id
+            ))
+            app_module.db.session.commit()
+
+        blocked = self.client.post(f'/inventory/{item_id}/edit', data={
+            'name': 'Editable Item',
+            'category': 'Events & Banqueting',
+            'subcategory': 'Tableware',
+            'unit_of_measure': 'Pieces',
+            'purchase_unit': 'Box',
+            'units_per_purchase_unit': '12',
+            'reorder_level': '6',
+            'unit_cost': '10.00',
+            'billing_price': '25.00',
+            'is_consumable': 'true'
+        })
+        self.assertEqual(blocked.status_code, 302)
+        with self.app.app_context():
+            self.assertFalse(app_module.db.session.get(
+                app_module.InventoryItem, item_id
+            ).is_consumable)
+
     def test_inventory_workflows_reject_wrong_item_types_and_non_admin_approval(self):
         with self.app.app_context():
             department = app_module.Department(name='Bar')
@@ -762,6 +1347,13 @@ class SQLiteApplicationTests(unittest.TestCase):
                 ).current_stock,
                 9
             )
+            auto_receivable = app_module.RecoveryReceivable.query.filter_by(
+                transfer_id=transfer_id
+            ).one()
+            self.assertTrue(auto_receivable.reference.startswith('RCV'))
+            self.assertEqual(
+                Decimal(str(auto_receivable.amount)), Decimal('100.00')
+            )
             # Recovery must use the cost snapshot, not the current item cost.
             item = app_module.db.session.get(app_module.InventoryItem, item_id)
             item.unit_cost = Decimal('150.00')
@@ -853,7 +1445,10 @@ class SQLiteApplicationTests(unittest.TestCase):
         self.assertEqual(exported.status_code, 200)
         csv_text = exported.get_data(as_text=True)
         self.assertIn('Phase One Tissue', csv_text)
-        self.assertIn('118.00', csv_text)
+        self.assertIn('Billing Price', csv_text)
+        self.assertIn('18.00', csv_text)
+        self.assertIn('100.00', csv_text)
+        self.assertNotIn('Total', csv_text)
 
     def test_legacy_transfer_lines_appear_in_inventory_custody_view(self):
         with self.app.app_context():
@@ -1012,6 +1607,44 @@ class SQLiteApplicationTests(unittest.TestCase):
         thermal = self.client.get(f'/lpo_thermal/{expense_id}')
         self.assertEqual(thermal.status_code, 200)
         self.assertIn('Cleaning fluid', thermal.get_data(as_text=True))
+
+    def test_bill_requisition_prints_supplier_and_invoice_reference(self):
+        with self.app.app_context():
+            supplier = app_module.Supplier(name='Print Supplier')
+            app_module.db.session.add(supplier)
+            app_module.db.session.flush()
+            app_module.db.session.add(app_module.Expense(
+                id='BILLPRINT1',
+                doc_type='Bill',
+                date_created='2026-12-04 08:00',
+                caretaker_name='Test Buyer',
+                item_description='Supplier service',
+                estimated_amount='750.00',
+                actual_amount='0.00',
+                invoice_ref='INV-77',
+                status='Pending Purchase',
+                supplier_id=supplier.id,
+                logged_by='admin',
+                approved_by='approver',
+                receipt_status='NOT_REQUIRED'
+            ))
+            app_module.db.session.commit()
+        thermal = self.client.get('/lpo_thermal/BILLPRINT1')
+        self.assertEqual(thermal.status_code, 200)
+        text = thermal.get_data(as_text=True)
+        self.assertIn('Print Supplier', text)
+        self.assertIn('INV-77', text)
+        self.assertIn('BILL NO', text)
+        self.assertIn('/static/gymkhana-logo.jpeg', text)
+        self.assertIn('P.O. Box 62-01000 THIKA', text)
+        self.assertIn('P051107398K', text)
+        self.assertIn('BILL TOTAL', text)
+        self.assertNotIn('LPO NO', text)
+        printed = self.client.get('/lpo/BILLPRINT1')
+        printed_text = printed.get_data(as_text=True)
+        self.assertIn('Bill Requisition', printed_text)
+        self.assertIn('Print Supplier', printed_text)
+        self.assertIn('INV-77', printed_text)
 
     def test_goods_receipt_partial_matching_and_price_variance_controls(self):
         with self.app.app_context():
@@ -2197,6 +2830,193 @@ class SQLiteApplicationTests(unittest.TestCase):
             transaction = app_module.Transaction.query.one()
             self.assertEqual(transaction.account_number, 'GUEST')
 
+    def test_guest_bill_can_contain_multiple_services(self):
+        with self.app.app_context():
+            app_module.db.session.add(app_module.Service(
+                name='Swimming Fee',
+                price=300.0,
+                account_number='SWIM'
+            ))
+            app_module.db.session.commit()
+        response = self.client.post('/create_bill', data={
+            'customer_name': 'Multi Guest',
+            'service[]': ['Temporary Guest Fee', 'Swimming Fee'],
+            'quantity[]': ['2', '1'],
+            'custom_amount[]': ['', ''],
+            'guest_pax': '1'
+        })
+        self.assertEqual(response.status_code, 302)
+        invoice = self.client.get(response.location)
+        self.assertEqual(invoice.status_code, 200)
+        self.assertIn(b'Temporary Guest Fee', invoice.data)
+        self.assertIn(b'Swimming Fee', invoice.data)
+        with self.app.app_context():
+            transaction = app_module.Transaction.query.one()
+            self.assertEqual(transaction.amount, '700.00')
+            self.assertEqual(transaction.category, 'Multiple services')
+            self.assertEqual(transaction.pax, 3)
+            self.assertEqual(transaction.guest_pax, 1)
+            self.assertEqual(transaction.customer_name, 'Multi Guest')
+            self.assertIsNone(transaction.account_number)
+            self.assertEqual(len(transaction.lines), 2)
+            self.assertEqual(
+                [line.service_name for line in transaction.lines],
+                ['Temporary Guest Fee', 'Swimming Fee']
+            )
+        analytics = self.client.get(
+            f'/api/portal/sales-analytics?date={date.today().isoformat()}'
+        ).get_json()
+        self.assertEqual(
+            analytics['categories']['Temporary Guest Fee']['quantity'], 2
+        )
+        self.assertEqual(
+            analytics['categories']['Swimming Fee']['quantity'], 1
+        )
+        self.assertEqual(analytics['total_bill_count'], 1)
+
+    def test_custom_mpesa_account_and_admin_can_void_pending_bill(self):
+        response = self.client.post('/create_bill', data={
+            'customer_name': 'Void Guest',
+            'category': 'Temporary Guest Fee',
+            'pax': '1',
+            'mpesa_account': 'CUSTOM1'
+        })
+        self.assertEqual(response.status_code, 302)
+        with self.app.app_context():
+            transaction = app_module.Transaction.query.one()
+            transaction_id = transaction.id
+            self.assertEqual(transaction.account_number, 'CUSTOM1')
+        invoice = self.client.get(response.location)
+        self.assertIn(b'CUSTOM1', invoice.data)
+
+        with self.client.session_transaction() as session:
+            session['user'] = 'cashier'
+            session['role'] = 'cashier'
+        denied = self.client.post(
+            f'/invoice/{transaction_id}/void',
+            data={'reason': 'Cashier should not void'}
+        )
+        self.assertEqual(denied.status_code, 302)
+        with self.app.app_context():
+            self.assertEqual(
+                app_module.db.session.get(
+                    app_module.Transaction, transaction_id
+                ).status,
+                'Pending'
+            )
+
+        with self.client.session_transaction() as session:
+            session['user'] = 'admin'
+            session['role'] = 'admin'
+        voided = self.client.post(
+            f'/invoice/{transaction_id}/void',
+            data={'reason': 'Guest cancelled the booking'}
+        )
+        self.assertEqual(voided.status_code, 302)
+        with self.app.app_context():
+            transaction = app_module.db.session.get(
+                app_module.Transaction, transaction_id
+            )
+            self.assertEqual(transaction.status, 'Void')
+            self.assertEqual(transaction.void_reason, 'Guest cancelled the booking')
+            self.assertEqual(transaction.voided_by, 'admin')
+        invoice = self.client.get(f'/invoice/{transaction_id}')
+        self.assertIn(b'VOID BILL', invoice.data)
+        self.assertIn(b'Guest cancelled the booking', invoice.data)
+        self.client.post(
+            f'/confirm_payment/{transaction_id}',
+            data={'payment_method': 'Cash'}
+        )
+        with self.app.app_context():
+            self.assertEqual(
+                app_module.db.session.get(
+                    app_module.Transaction, transaction_id
+                ).status,
+                'Void'
+            )
+
+    def test_billing_inventory_item_deducts_stock_and_void_restores_it(self):
+        with self.app.app_context():
+            item = app_module.InventoryItem(
+                name='Billing Spoons',
+                category='Events & Banqueting',
+                subcategory='Tableware',
+                unit_of_measure='Pieces',
+                current_stock=5,
+                billing_price='100.00',
+                unit_cost='40.00',
+                is_consumable=False
+            )
+            app_module.db.session.add(item)
+            app_module.db.session.commit()
+            item_id = item.id
+
+        response = self.client.post('/create_bill', data={
+            'customer_name': 'Inventory Guest',
+            'guest_pax': '1',
+            'line_kind[]': ['inventory'],
+            'line_ref[]': [str(item_id)],
+            'quantity[]': ['2'],
+            'custom_amount[]': ['']
+        })
+        self.assertEqual(response.status_code, 302)
+        with self.app.app_context():
+            item = app_module.db.session.get(
+                app_module.InventoryItem, item_id
+            )
+            self.assertEqual(item.current_stock, 3)
+            transaction = app_module.Transaction.query.one()
+            transaction_id = transaction.id
+            self.assertEqual(transaction.amount, '200.00')
+            self.assertEqual(transaction.lines[0].inventory_item_id, item_id)
+            self.assertEqual(transaction.lines[0].quantity, 2)
+        voided = self.client.post(
+            f'/invoice/{transaction_id}/void',
+            data={'reason': 'Guest cancelled the event'}
+        )
+        self.assertEqual(voided.status_code, 302)
+        with self.app.app_context():
+            item = app_module.db.session.get(
+                app_module.InventoryItem, item_id
+            )
+            self.assertEqual(item.current_stock, 5)
+            self.assertEqual(
+                app_module.Transaction.query.one().status, 'Void'
+            )
+
+    def test_billing_blocks_quantity_above_available_stock(self):
+        with self.app.app_context():
+            item = app_module.InventoryItem(
+                name='Billing Tables',
+                category='Events & Banqueting',
+                subcategory='Event Furniture',
+                unit_of_measure='Pieces',
+                current_stock=2,
+                billing_price='500.00',
+                unit_cost='200.00',
+                is_consumable=False
+            )
+            app_module.db.session.add(item)
+            app_module.db.session.commit()
+            item_id = item.id
+        response = self.client.post('/create_bill', data={
+            'customer_name': 'Overbooked Guest',
+            'guest_pax': '1',
+            'line_kind[]': ['inventory'],
+            'line_ref[]': [str(item_id)],
+            'quantity[]': ['3'],
+            'custom_amount[]': ['']
+        })
+        self.assertEqual(response.status_code, 302)
+        with self.app.app_context():
+            self.assertEqual(app_module.Transaction.query.count(), 0)
+            self.assertEqual(
+                app_module.db.session.get(
+                    app_module.InventoryItem, item_id
+                ).current_stock,
+                2
+            )
+
     def test_guest_bill_payment_supports_cash_and_m_pesa_only(self):
         with self.app.app_context():
             app_module.db.session.add(app_module.Transaction(
@@ -2827,7 +3647,8 @@ class SQLiteApplicationTests(unittest.TestCase):
             'action': 'update',
             'old_name': 'Temporary Guest Fee',
             'new_name': 'Temporary Guest Access',
-            'price': '275.50'
+            'price': '275.50',
+            'charge_per_guest': 'on'
         })
         self.assertEqual(response.status_code, 302)
         with self.app.app_context():
@@ -2836,6 +3657,7 @@ class SQLiteApplicationTests(unittest.TestCase):
             )
             self.assertIsNotNone(service)
             self.assertEqual(service.price, 275.5)
+            self.assertTrue(service.charge_per_guest)
             self.assertIsNone(app_module.db.session.get(
                 app_module.Service, 'Temporary Guest Fee'
             ))

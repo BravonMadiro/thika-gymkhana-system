@@ -94,6 +94,7 @@ function App() {
     }
     if (!identity?.authenticated) return;
     const portalMatch = {
+      '/billing': 'billing',
       '/expenses': 'expenses',
       '/transfers': 'transfers',
       '/admin': 'admin',
@@ -171,6 +172,7 @@ function App() {
       if (response.redirected) {
         const redirectedPath = new URL(response.url).pathname;
         if (redirectedPath.startsWith('/invoice/')) {
+          try { window.sessionStorage.removeItem('tgc_billing_draft'); } catch (storageError) { /* ignore */ }
           window.location.assign(redirectedPath);
           return;
         }
@@ -187,6 +189,7 @@ function App() {
       if (window.location.pathname.startsWith('/api/')) return;
       const currentPath = window.location.pathname;
       const portalPages = {
+        '/billing': 'billing',
         '/expenses': 'expenses',
         '/transfers': 'transfers',
         '/admin': 'admin',
@@ -224,7 +227,7 @@ function App() {
     setSidebarOpen(false);
   };
   return (
-    <div className={`app-shell ${isInventory ? 'inventory-theme' : ''}`}>
+    <div className="app-shell club-theme">
       <Sidebar
         open={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
@@ -234,10 +237,10 @@ function App() {
         onLogout={signOut}
       />
       {sidebarOpen && <button className="scrim" onClick={() => setSidebarOpen(false)} aria-label="Close navigation" />}
-      <main className={`workspace ${isInventory ? 'inventory-workspace' : ''}`}>
+      <main className={`workspace club-workspace ${isInventory ? 'inventory-workspace' : ''}`}>
         <div className="topbar">
           <button className="icon-button mobile-menu" onClick={() => setSidebarOpen(true)} aria-label="Open navigation"><Menu size={20} /></button>
-          <div className="search-box"><Search size={17} /><span>Search records and inventory</span></div>
+          <a href="/bills" className="search-box" onClick={(event) => { event.preventDefault(); navigate('/bills'); }}><Search size={17} /><span>Search bills</span></a>
           <div className="topbar-user"><span>{identity.display_name || identity.user}</span><span className="avatar">{(identity.display_name || identity.user || 'U').slice(0, 1).toUpperCase()}</span></div>
         </div>
         {error && <div className="alert alert-error" role="alert">{error}<button onClick={() => setError('')} aria-label="Dismiss"><X size={16} /></button></div>}
@@ -252,47 +255,70 @@ function App() {
 
 function Sidebar({ open, onClose, active, navigate, onLogout, role }) {
   const groups = [
-    { title: 'OPERATIONS', description: 'Daily Club Operations', links: [
-      { id: 'overview', label: 'Overview', href: '/', icon: LayoutDashboard }
+    { title: 'Stores', links: [
+      { id: '/inventory', label: 'Store and assets', href: '/inventory', icon: Boxes },
+      { id: '/transfers', label: 'Asset transfers', href: '/transfers', icon: ArrowLeftRight },
+      { id: '/fixed_assets', label: 'Fixed assets', href: '/fixed_assets', icon: BriefcaseBusiness }
     ] },
-    { title: 'HR OPERATIONS', description: 'Staff & Personnel Management', links: [
-      { id: '/hr/attendance', label: 'Staff Attendance', href: '/hr/attendance', icon: Users },
-      { id: '/hr/staff/add', label: 'Register Staff', href: '/hr/staff/add', icon: Plus },
-      { id: '/hr/report', label: 'HR Reports', href: '/hr/report', icon: FileBarChart2 }
+    { title: 'Procurement and finance', links: [
+      { id: '/expenses', label: 'Procurement', href: '/expenses', icon: CircleDollarSign },
+      { id: '/procurement_analytics', label: 'Procurement analytics', href: '/procurement_analytics', icon: FileBarChart2 },
+      { id: '/recovery_receivables', label: 'Recovery receivables', href: '/recovery_receivables', icon: CircleDollarSign }
     ] },
-    { title: 'MANAGEMENT & ANALYTICS', description: 'Business Operations', links: [
-      { id: '/expenses', label: 'Accounts & Procurement', href: '/expenses', icon: CircleDollarSign },
-      { id: '/inventory', label: 'Store & assets', href: '/inventory', icon: Boxes },
-      { id: '/transfers', label: 'Asset Transfers', href: '/transfers', icon: ArrowLeftRight },
-      { id: '/fixed_assets', label: 'Fixed Assets', href: '/fixed_assets', icon: BriefcaseBusiness },
-      { id: '/recovery_receivables', label: 'Recovery Receivables', href: '/recovery_receivables', icon: CircleDollarSign },
-      { id: '/procurement_analytics', label: 'Procurement Analytics', href: '/procurement_analytics', icon: FileBarChart2 },
-      { id: '/analytics', label: 'Sales Analytics', href: '/analytics', icon: FileBarChart2 }
+    { title: 'People', links: [
+      { id: '/hr/attendance', label: 'Staff attendance', href: '/hr/attendance', icon: Users },
+      { id: '/hr/staff/add', label: 'Register staff', href: '/hr/staff/add', icon: Plus },
+      { id: '/hr/report', label: 'HR reports', href: '/hr/report', icon: FileBarChart2 }
+    ] },
+    { title: 'Insights', links: [
+      { id: '/analytics', label: 'Sales analytics', href: '/analytics', icon: FileBarChart2 }
     ] },
     ...(role === 'admin' ? [{
-      title: 'ADMINISTRATION',
-      description: 'System & Settings',
+      title: 'Administration',
       links: [
-        { id: '/admin', label: 'User Administration', href: '/admin', icon: Users },
-        { id: '/manage_services', label: 'Service Pricing', href: '/manage_services', icon: Settings }
+        { id: '/admin', label: 'User administration', href: '/admin', icon: Users },
+        { id: '/manage_services', label: 'Service pricing', href: '/manage_services', icon: Settings },
+        { id: '/admin/legacy-bills', label: 'Legacy bills', href: '/admin/legacy-bills', icon: FileBarChart2 }
       ]
     }] : [])
   ];
+  const renderLink = ({ id, label, href, icon: Icon }) => <a
+    key={id}
+    href={href}
+    className={`nav-link ${active === id ? 'nav-active' : ''}`}
+    aria-current={active === id ? 'page' : undefined}
+    onClick={(event) => {
+      event.preventDefault();
+      navigate(href);
+      onClose();
+    }}
+  ><Icon size={17} /><span>{label}</span></a>;
   return (
     <aside className={`sidebar ${open ? 'sidebar-open' : ''}`}>
       <div className="brand"><div className="brand-mark">T</div><div><strong>TGC Ops</strong><small>Thika Gymkhana Club</small></div><ChevronDown size={16} className="brand-chevron" /></div>
+      <nav aria-label="Overview">
+        <a
+          href="/"
+          className={`nav-link ${active === '/' || active === 'overview' ? 'nav-active' : ''}`}
+          aria-current={active === '/' ? 'page' : undefined}
+          onClick={(event) => { event.preventDefault(); navigate('/'); onClose(); }}
+        ><LayoutDashboard size={17} /><span>Overview</span></a>
+        <a
+          href="/billing"
+          className={`nav-link ${active === '/billing' ? 'nav-active' : ''}`}
+          aria-current={active === '/billing' ? 'page' : undefined}
+          onClick={(event) => { event.preventDefault(); navigate('/billing'); onClose(); }}
+        ><CircleDollarSign size={17} /><span>Guest billing</span></a>
+        <a
+          href="/bills"
+          className={`nav-link ${active === '/bills' ? 'nav-active' : ''}`}
+          aria-current={active === '/bills' ? 'page' : undefined}
+          onClick={(event) => { event.preventDefault(); navigate('/bills'); onClose(); }}
+        ><Search size={17} /><span>Bill search</span></a>
+      </nav>
       {groups.map((group) => <nav key={group.title} aria-label={group.title}>
-        <div className="side-label">{group.title}<small>{group.description}</small></div>
-        {group.links.map(({ id, label, href, icon: Icon }) => <a
-          key={id}
-          href={href}
-          className={`nav-link ${active === id || (id === 'overview' && active === '/') ? 'nav-active' : ''}`}
-          onClick={(event) => {
-            event.preventDefault();
-            navigate(href);
-            onClose();
-          }}
-        ><Icon size={17} /><span>{label}</span></a>)}
+        <div className="side-label">{group.title}</div>
+        {group.links.map(renderLink)}
       </nav>)}
       <div className="sidebar-bottom">
         <button className="nav-link logout-link" onClick={onLogout}><LogOut size={17} /><span>Log out</span></button>
@@ -303,8 +329,8 @@ function Sidebar({ open, onClose, active, navigate, onLogout, role }) {
 }
 
 function isReactPath(path) {
-  return ['/', '/inventory', '/expenses', '/transfers', '/admin',
-    '/manage_services', '/procurement_analytics', '/fixed_assets',
+  return ['/', '/billing', '/bills', '/inventory', '/inventory/import', '/expenses', '/transfers', '/admin',
+    '/manage_services', '/admin/legacy-bills', '/procurement_analytics', '/fixed_assets',
     '/recovery_receivables',
     '/hr/attendance', '/hr/staff/add', '/hr/report', '/analytics',
     '/shift_report'].includes(path) ||
@@ -325,17 +351,10 @@ function Overview({ summary, navigate, onSubmit }) {
         <Metric icon={PackageCheck} color="violet" label="Assets in Use" value={summary?.inventory?.active_assets ?? '—'} detail="Currently assigned or borrowed" />
       </div>
       <section className="section-card">
-        <div className="section-title"><div><span className="section-index">01</span><div><h2>Guest billing & payments</h2><p>Use current service rates and preserve each payment reference</p></div></div></div>
-        <form action="/create_bill" method="post" onSubmit={onSubmit} className="billing-form">
-          <label>Guest / customer name<input name="customer_name" maxLength="120" required placeholder="Guest name" /></label>
-          <label>Service category<select name="category" required>{(summary?.services || []).map((service) => <option key={service.name} value={service.name}>{service.name} · {currency.format(Number(service.price))}</option>)}</select></label>
-          <label>Quantity / pax<input name="pax" type="number" min="1" defaultValue="1" required /></label>
-          <label>Custom amount (optional)<input name="custom_amount" type="number" min="0.01" step="0.01" placeholder="Use standard rate" /></label>
-          <button className="primary-button" type="submit">Create bill <CircleDollarSign size={16} /></button>
-        </form>
+        <div className="section-title"><div><span className="section-index">01</span><div><h2>Guest billing & payments</h2><p>Create a bill on the dedicated billing page. This table shows today’s bills.</p></div></div><button className="primary-button" onClick={() => navigate('/billing')}>New guest bill <CircleDollarSign size={16} /></button></div>
         <div className="table-wrap">
-          <table><thead><tr><th>Bill</th><th>Guest</th><th>Service</th><th>Amount</th><th>Status</th><th>Payment</th><th>Action</th></tr></thead>
-            <tbody>{(summary?.transactions || []).length ? summary.transactions.map((transaction) => <tr key={transaction.id}><td className="mono"><a href={`/invoice/${transaction.id}`}>{transaction.id}</a></td><td>{transaction.customer_name}</td><td>{transaction.category}</td><td>{currency.format(Number(transaction.amount))}</td><td><Status value={transaction.status} /></td><td>{transaction.status === 'Paid' ? `${transaction.payment_method} · ${transaction.reference}` : 'Awaiting payment'}</td><td>{transaction.status === 'Pending' ? <GuestPaymentForm transactionId={transaction.id} onSubmit={onSubmit} /> : <a className="text-button success-text" href={`/invoice/${transaction.id}`}>View invoice</a>}</td></tr>) : <EmptyRow columns={7} text="No bills have been recorded today." />}</tbody>
+          <table className="overview-billing-table"><thead><tr><th>Bill</th><th>Guest</th><th>Service</th><th>Amount</th><th>Status</th><th>Payment</th><th>Action</th></tr></thead>
+            <tbody>{(summary?.transactions || []).length ? summary.transactions.map((transaction) => <tr key={transaction.id}><td className="mono" data-label="Bill"><a href={`/invoice/${transaction.id}`}>{transaction.id}</a></td><td data-label="Guest">{transaction.customer_name}</td><td data-label="Service">{transaction.service_summary || transaction.category}</td><td data-label="Amount">{currency.format(Number(transaction.amount))}</td><td data-label="Status"><Status value={transaction.status} /></td><td data-label="Payment">{transaction.status === 'Paid' ? `${transaction.payment_method} · ${transaction.reference}` : 'Awaiting payment'}</td><td data-label="Action">{transaction.status === 'Pending' ? <GuestPaymentForm transactionId={transaction.id} onSubmit={onSubmit} /> : <a className="text-button success-text" href={`/invoice/${transaction.id}`}>View invoice</a>}</td></tr>) : <EmptyRow columns={7} text="No bills have been recorded today." />}</tbody>
           </table>
         </div>
       </section>
@@ -347,7 +366,7 @@ function Overview({ summary, navigate, onSubmit }) {
           <a className="quick-card" href="/expenses"><BriefcaseBusiness size={19} /><strong>Procurement & accounts</strong><span>Purchase documents, approval, and payment evidence</span></a>
         </div>
       </section>
-          </section>
+    </section>
   );
 }
 
@@ -372,6 +391,10 @@ function PortalRouter({ path, portal, summary, role, user, navigate, onSubmit })
   if (path === '/expenses') return <ExpensesPage data={portal} role={role} user={user} navigate={navigate} onSubmit={onSubmit} />;
   if (path === '/transfers') return <TransfersPage data={portal} role={role} user={user} onSubmit={onSubmit} />;
   if (path === '/admin') return <AdminPage data={portal} user={user} onSubmit={onSubmit} />;
+  if (path === '/billing') return <BillingPage data={portal} onSubmit={onSubmit} navigate={navigate} />;
+  if (path === '/bills') return <BillSearchPage />;
+  if (path === '/inventory/import') return <InventoryImportPage role={role} navigate={navigate} />;
+  if (path === '/admin/legacy-bills') return <LegacyBillsPage role={role} />;
   if (path === '/manage_services') return <ServicesPage data={portal} onSubmit={onSubmit} />;
   if (path === '/procurement_analytics') return <ProcurementPage data={portal} navigate={navigate} />;
   if (path === '/fixed_assets') return <FixedAssetsPage data={portal} role={role} onSubmit={onSubmit} />;
@@ -397,8 +420,9 @@ function ActionMenu({ label = 'More actions', children }) {
   return <details className="action-menu"><summary className="secondary-button">{label}<ChevronDown size={15} /></summary><div className="action-menu-panel" onClick={close}>{children}</div></details>;
 }
 
-function RowActionMenu({ label = 'Actions', children }) {
-  return <details className="row-menu"><summary className="text-button">{label}<ChevronDown size={13} /></summary><div className="row-menu-panel">{children}</div></details>;
+function RowActionMenu({ label = 'Actions', children, title = 'Actions' }) {
+  const [open, setOpen] = useState(false);
+  return <><button type="button" className="text-button row-action-trigger" onClick={(event) => { event.preventDefault(); setOpen(true); }}>{label}<ChevronDown size={13} /></button>{open && <Modal title={title} description="Choose an action to continue." onClose={() => setOpen(false)}><div className="row-action-sheet" onClick={(event) => { if (!event.target.closest('form')) setOpen(false); }}>{children}</div></Modal>}</>;
 }
 
 function DataTable({ headers, children, empty = 'No records found.' }) {
@@ -499,9 +523,9 @@ function ExpensesPage({ data, role, user, navigate, onSubmit }) {
           <div className="purchase-lines">
             {lineRows.map((row, index) => <div className="purchase-line" key={row.id}>
               <div className="purchase-line-head"><strong>Line {index + 1}</strong>{lineRows.length > 1 && <button type="button" className="text-button danger-text" onClick={() => setLineRows(lineRows.filter((entry) => entry.id !== row.id))}>Remove line</button>}</div>
-              <div className="portal-form">
-                <label>Inventory item (optional)<select name="line_item_id[]" defaultValue="" onChange={fillLine}><option value="">Non-stock or service</option>{(data.inventory_items || []).filter((item) => item.is_active).map((item) => <option key={item.id} value={item.id}>{item.name} · {item.category}</option>)}</select></label>
-                <label>Description<input name="line_description[]" maxLength="500" required placeholder={`Line ${index + 1} description`} /></label>
+              <div className="purchase-line-fields">
+                <label className="full">Inventory item (optional)<select name="line_item_id[]" defaultValue="" onChange={fillLine}><option value="">Non-stock or service</option>{(data.inventory_items || []).filter((item) => item.is_active).map((item) => <option key={item.id} value={item.id}>{item.name} · {item.category}</option>)}</select></label>
+                <label className="full">Description<input name="line_description[]" maxLength="500" required placeholder={`Line ${index + 1} description`} /></label>
                 <label>Category<select name="line_category[]" defaultValue="Services & Other">{(data.categories || []).map((category) => <option key={category}>{category}</option>)}</select></label>
                 <label>Quantity<input name="line_quantity[]" type="number" min="0.001" step="0.001" defaultValue="1" required /></label>
                 <label>Unit cost (KSh)<input name="line_unit_cost[]" type="number" min="0.01" step="0.01" required /></label>
@@ -543,29 +567,71 @@ function ExpensesPage({ data, role, user, navigate, onSubmit }) {
       </DataTable>
     </section>
 
-    <section className="section-card">
+    <section className="section-card" id="purchase-documents">
       <div className="section-title"><div><span className="section-index">03</span><div><h2>Purchase and recovery documents</h2><p>{visibleExpenses.length} document(s) shown · Receive goods, match invoices, and record payment</p></div></div></div>
       <div className="tabs portal-tabs" aria-label="Filter documents by status">{workflowFilters.map(([status, label]) => <button key={status} type="button" className={workflowFilter === status ? 'tab-current' : ''} aria-pressed={workflowFilter === status} onClick={() => setWorkflowFilter(status)}>{label} <span>{workflowCounts[status]}</span></button>)}</div>
       <div className="tabs portal-tabs">{[['ALL', 'All'], ['LPO', 'LPOs'], ['BILL', 'Bills']].map(([value, label]) => <button key={value} className={filter === value ? 'tab-current' : ''} onClick={() => { setFilter(value); setWorkflowFilter('ALL'); navigate(value === 'ALL' ? '/expenses' : `/expenses?type=${value}`); }}>{label} <span>{data.counts[value.toLowerCase()] ?? data.counts.all}</span></button>)}</div>
-      <DataTable headers={['Reference / documents', 'Supplier / buyer', 'Description / lines', 'Ordered / received / paid', 'Receipt / match', 'Status', 'Controls']}>
-        {visibleExpenses.map((expense) => <tr key={expense.id}>
-          <td className="item-cell"><span className="type-pill">{expense.doc_type}</span><strong>{expense.id}</strong><small>{expense.date_created}</small><RowActionMenu label="Print"><a className="menu-item" href={`/lpo/${expense.id}`} target="_blank" rel="noreferrer">A4 document</a><a className="menu-item" href={`/lpo_thermal/${expense.id}`} target="_blank" rel="noreferrer">Thermal slip</a></RowActionMenu></td>
-          <td>{expense.supplier || 'Unassigned supplier'}<small>{expense.department || 'Unassigned department'} · {expense.caretaker_name}</small><small className="rejection-note">Prepared: {expense.logged_by || '—'}{expense.approved_by && ` · Approved: ${expense.approved_by}`}</small></td>
-          <td>{expense.item_description}{expense.lines?.length > 0 && <small>{expense.lines.map((line) => `${line.description} x${line.quantity_ordered}`).join(' · ')}</small>}{expense.rejection_reason && <small className="rejection-note">{expense.rejection_reason}</small>}</td>
-          <td>Ordered: {currency.format(Number(expense.ordered_value || 0))}<br/>Received: {currency.format(Number(expense.received_value || 0))}<br/><strong>Paid: {currency.format(Number(expense.actual_amount))}</strong>{expense.outstanding_value && Number(expense.outstanding_value) > 0 && <small className="rejection-note">Outstanding receipt: {currency.format(Number(expense.outstanding_value))}</small>}</td>
-          <td><Status value={expense.receipt_status} /><Status value={expense.match_status} />{Number(expense.price_variance || 0) !== 0 && <small className="rejection-note">Price variance: {currency.format(Number(expense.price_variance))}</small>}{expense.receipts?.length > 0 && <small>GRNs: {expense.receipts.map((receipt) => receipt.id).join(', ')}</small>}</td>
-          <td><Status value={expense.status} /><div className="payment-history">{expense.payments?.map((payment) => <p key={payment.id}>{payment.date} · {currency.format(Number(payment.amount))} · {payment.paid_by || 'Unknown'}{payment.invoice_ref && ` · ${payment.invoice_ref}`}{payment.receipt_file && <> · <a href={`/expense_payment_receipt/${payment.id}`} target="_blank" rel="noreferrer">Proof</a></>}</p>)}</div></td>
-          <td className="control-cell">
-            {expense.status === 'Pending Approval' && role === 'admin' && expense.logged_by !== user && <><form action={`/approve_expense/${expense.id}`} method="post" onSubmit={onSubmit}><button className="text-button success-text">Approve {expense.doc_type}</button></form><form action={`/reject_expense/${expense.id}`} method="post" onSubmit={onSubmit} className="stack-form"><input name="reason" placeholder="Rejection reason" maxLength="500" required /><button className="text-button danger-text">Reject</button></form></>}
-            {expense.status === 'Pending Approval' && role === 'admin' && expense.logged_by === user && <span className="muted">You prepared this document. Another administrator must approve it.</span>}
-            {expense.can_receive && role === 'admin' && <button type="button" className="text-button" onClick={() => setReceiptExpenseId(expense.id)}>Receive goods</button>}
-            {['Pending Purchase', 'Partially Paid'].includes(expense.status) && role === 'admin' && expense.logged_by !== user && expense.can_pay && <button type="button" className="text-button success-text" onClick={() => setPayExpenseId(expense.id)}>Record payment</button>}
-            {['Pending Purchase', 'Partially Paid'].includes(expense.status) && role === 'admin' && expense.logged_by !== user && !expense.can_pay && <span className="muted">Receive goods before recording payment.</span>}
-            {['Pending Purchase', 'Partially Paid'].includes(expense.status) && role === 'admin' && expense.logged_by === user && <span className="muted">You prepared this document. Another administrator must record payment.</span>}
-            {['Pending Approval', 'Pending Purchase', 'Partially Paid'].includes(expense.status) && role !== 'admin' && <span className="muted">Administrator access is required to approve, receive, or record payments.</span>}
-          </td>
-        </tr>)}
-      </DataTable>
+      <div className="purchase-doc-list">
+        {visibleExpenses.length ? visibleExpenses.map((expense) => {
+          const receiptRequired = expense.receipt_status !== 'NOT_REQUIRED';
+          const balance = Number(expense.ordered_value || 0) - Number(expense.actual_amount || 0);
+          return <article className="doc-sheet" key={expense.id}>
+            <header className="doc-sheet-head">
+              <div className="doc-heading">
+                <span className="doc-type">{expense.doc_type === 'Bill' ? 'Bill requisition' : expense.doc_type === 'LPO' ? 'Local purchase order' : expense.doc_type}</span>
+                <div className="doc-title-row"><strong>{expense.id}</strong><span>{expense.date_created}</span></div>
+              </div>
+              <div className="doc-head-right">
+                <div className="doc-head-statuses"><Status value={expense.status} /><Status value={expense.receipt_status} /><Status value={expense.match_status} /></div>
+                <RowActionMenu label="Print" title="Print document"><a className="menu-item" href={`/lpo/${expense.id}`} target="_blank" rel="noreferrer">A4 document</a><a className="menu-item" href={`/lpo_thermal/${expense.id}`} target="_blank" rel="noreferrer">Thermal slip</a></RowActionMenu>
+              </div>
+            </header>
+            <div className="doc-sheet-grid">
+              <div className="doc-sheet-main">
+                <section className="doc-party">
+                  <span className="doc-label">Supplier</span>
+                  <strong>{expense.supplier || 'Unassigned supplier'}</strong>
+                  <span>{expense.department || 'Unassigned department'} · Buyer / caretaker: {expense.caretaker_name}</span>
+                </section>
+                <section className="doc-lines">
+                  <span className="doc-label">Line items</span>
+                  {expense.lines?.length > 0 ? <table className="doc-items-table"><thead><tr><th>Description</th><th>Qty</th><th>Unit cost</th><th>Total</th></tr></thead><tbody>{expense.lines.map((line) => <tr key={line.line_no}><td><strong>{line.description}</strong>{line.item && <small>{line.item}</small>}</td><td>{line.quantity_ordered}</td><td>{currency.format(Number(line.unit_cost))}</td><td>{currency.format(Number(line.line_total))}</td></tr>)}</tbody></table> : <p>{expense.item_description}</p>}
+                  {expense.rejection_reason && <p className="rejection-note">{expense.rejection_reason}</p>}
+                </section>
+              </div>
+              <aside className="doc-summary">
+                <span className="doc-label">Summary</span>
+                <div className="doc-summary-row"><span>Ordered</span><strong>{currency.format(Number(expense.ordered_value || 0))}</strong></div>
+                {receiptRequired && <div className="doc-summary-row"><span>Received</span><strong>{currency.format(Number(expense.received_value || 0))}</strong></div>}
+                <div className="doc-summary-row"><span>Paid</span><strong>{currency.format(Number(expense.actual_amount))}</strong></div>
+                <div className="doc-summary-row doc-summary-balance"><span>Balance due</span><strong>{currency.format(balance > 0 ? balance : 0)}</strong></div>
+                {receiptRequired && Number(expense.outstanding_value || 0) > 0 && <p className="doc-summary-note">Outstanding receipt: {currency.format(Number(expense.outstanding_value))}</p>}
+                {Number(expense.price_variance || 0) !== 0 && <p className="doc-summary-note rejection-note">Price variance: {currency.format(Number(expense.price_variance))}</p>}
+              </aside>
+            </div>
+            <footer className="doc-sheet-footer">
+              <div className="doc-audit">
+                <span>Prepared by <strong>{expense.logged_by || '—'}</strong></span>
+                <span>Approved by <strong>{expense.approved_by || 'Pending'}</strong></span>
+                {expense.receipts?.length > 0 && <span>GRNs <strong>{expense.receipts.map((receipt) => receipt.id).join(', ')}</strong></span>}
+                {expense.payments?.length > 0 && <div className="doc-payment-history"><span className="doc-label">Payments</span>{expense.payments.map((payment) => <p key={payment.id}>{payment.date} · {currency.format(Number(payment.amount))} · {payment.paid_by || 'Unknown'}{payment.invoice_ref && ` · ${payment.invoice_ref}`}{payment.receipt_file && <> · <a href={`/expense_payment_receipt/${payment.id}`} target="_blank" rel="noreferrer">Proof</a></>}</p>)}</div>}
+              </div>
+              <div className="doc-actions">
+                {expense.status === 'Pending Approval' && role === 'admin' && expense.logged_by !== user && <>
+                  <form action={`/approve_expense/${expense.id}`} method="post" onSubmit={onSubmit}><button className="secondary-button success-text">Approve {expense.doc_type}</button></form>
+                  <form action={`/reject_expense/${expense.id}`} method="post" onSubmit={onSubmit} className="doc-reject-form"><input name="reason" placeholder="Rejection reason" maxLength="500" required /><button className="text-button danger-text">Reject</button></form>
+                </>}
+                {expense.status === 'Pending Approval' && role === 'admin' && expense.logged_by === user && <span className="muted">You prepared this document. Another administrator must approve it.</span>}
+                {expense.can_receive && role === 'admin' && <button type="button" className="secondary-button" onClick={() => setReceiptExpenseId(expense.id)}>Receive goods</button>}
+                {['Pending Purchase', 'Partially Paid'].includes(expense.status) && role === 'admin' && expense.logged_by !== user && expense.can_pay && <button type="button" className="primary-button" onClick={() => setPayExpenseId(expense.id)}>Record payment</button>}
+                {['Pending Purchase', 'Partially Paid'].includes(expense.status) && role === 'admin' && expense.logged_by !== user && !expense.can_pay && <span className="muted">Receive goods before recording payment.</span>}
+                {['Pending Purchase', 'Partially Paid'].includes(expense.status) && role === 'admin' && expense.logged_by === user && <span className="muted">You prepared this document. Another administrator must record payment.</span>}
+                {['Pending Approval', 'Pending Purchase', 'Partially Paid'].includes(expense.status) && role !== 'admin' && <span className="muted">Administrator access is required to approve, receive, or record payments.</span>}
+              </div>
+            </footer>
+          </article>;
+        }) : <div className="empty-row">No purchase or recovery documents match this filter.</div>}
+      </div>
     </section>
 
     {receiptExpense && <Modal title={`Receive goods for ${receiptExpense.id}`} onClose={() => setReceiptExpenseId('')}>
@@ -610,30 +676,597 @@ function ExpensesPage({ data, role, user, navigate, onSubmit }) {
 }
 
 
+function LegacyBillsPage({ role }) {
+  const [query, setQuery] = useState('');
+  const [bills, setBills] = useState([]);
+  const [total, setTotal] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [file, setFile] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [result, setResult] = useState(null);
+
+  const loadBills = async (search) => {
+    setLoading(true);
+    try {
+      const response = await fetch(`/api/portal/legacy-bills?q=${encodeURIComponent(search)}`, { credentials: 'same-origin' });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error || 'Unable to load legacy bills.');
+      setBills(payload.bills || []);
+      setTotal(payload.total || 0);
+      setError('');
+    } catch (loadError) {
+      setError(loadError.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (role !== 'admin') return undefined;
+    const timer = window.setTimeout(() => loadBills(query), 250);
+    return () => window.clearTimeout(timer);
+  }, [query, role]);
+
+  if (role !== 'admin') {
+    return <section className="page-content"><PortalHeader title="Legacy bills" description="Administrator access is required." actions={<a className="secondary-button" href="/admin">Back to administration</a>} /><section className="section-card"><p className="muted" style={{ padding: 18 }}>Only administrators can import and search legacy bills.</p></section></section>;
+  }
+
+  const upload = async (event) => {
+    event.preventDefault();
+    if (!file) {
+      setError('Choose an Excel file first.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setResult(null);
+    const body = new FormData();
+    body.append('file', file);
+    try {
+      const response = await fetch('/admin/legacy-bills/import', { method: 'POST', body, credentials: 'same-origin' });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error || 'Unable to import the file.');
+      setResult(payload);
+      setFile(null);
+      await loadBills(query);
+    } catch (loadError) {
+      setError(loadError.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return <section className="page-content legacy-bills-page">
+    <PortalHeader title="Legacy bills" description="Import paid historical bills and search the register by bill ID, guest, service, reference, or date." actions={<a className="secondary-button" href="/admin">Back to administration</a>} />
+    <section className="section-card">
+      <div className="section-title"><div><span className="section-index">01</span><div><h2>Bulk import paid bills</h2><p>Download the template, fill it in, and upload. Every row is marked Paid and gets a system bill ID.</p></div></div><a className="primary-button" href="/admin/legacy-bills/template"><ArrowDownToLine size={16}/> Download Excel template</a></div>
+      <div className="import-notes"><p>Required fields: Customer Name, Historical Date, Service / Category, and Amount.</p><p>Payment method defaults to Cash, reference defaults to LEGACY, and pax defaults to 1. Imported bills are marked as legacy so they stay separate from new billing.</p></div>
+      <form onSubmit={upload} className="import-upload">
+        <label>Excel file<input type="file" accept=".xlsx" onChange={(event) => setFile(event.target.files?.[0] || null)} /></label>
+        <button className="primary-button" type="submit" disabled={busy || !file}>{busy ? 'Importing…' : 'Import paid bills'}</button>
+      </form>
+      {error && <div className="alert alert-error import-alert" role="alert">{error}</div>}
+      {result && <div className="legacy-import-result">
+        <strong>{result.imported} bill{result.imported === 1 ? '' : 's'} imported</strong>
+        {result.skipped > 0 && <span>{result.skipped} row{result.skipped === 1 ? '' : 's'} skipped</span>}
+        {result.errors?.length > 0 && <div className="import-errors">{result.errors.map((item) => <p key={`${item.row}-${item.message}`}>Row {item.row}: {item.message}</p>)}</div>}
+      </div>}
+    </section>
+    <section className="section-card">
+      <div className="section-title"><div><span className="section-index">02</span><div><h2>Search legacy bills</h2><p>{loading ? 'Searching…' : `${total} matching bill${total === 1 ? '' : 's'}${total > 200 ? ' · showing the latest 200' : ''}`}</p></div></div><label className="table-search"><Search size={16}/><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Bill ID, guest, reference, or date" /></label></div>
+      <DataTable headers={['Bill ID', 'Date', 'Guest', 'Service', 'Amount', 'Payment', 'Reference']} empty="No legacy bills found.">
+        {bills.map((bill) => <tr key={bill.id}><td className="mono"><a className="text-button" href={`/invoice/${bill.id}`}>{bill.id}</a></td><td>{bill.date}<small>Legacy</small></td><td>{bill.customer_name}</td><td>{bill.category}</td><td>{currency.format(Number(bill.amount))}</td><td>{bill.payment_method}</td><td className="mono">{bill.reference}</td></tr>)}
+      </DataTable>
+    </section>
+  </section>;
+}
+
 function AdminPage({ data, user, onSubmit }) {
   if (!data) return <div className="loading">Loading users…</div>;
-  return <section className="page-content"><PortalHeader title="Administration" description="Manage staff access and club accounts" actions={<a className="secondary-button" href="/manage_services">Manage service pricing</a>}/>
+  return <section className="page-content"><PortalHeader title="Administration" description="Manage staff access and club accounts" actions={<><a className="secondary-button" href="/admin/legacy-bills">Legacy bills</a><a className="secondary-button" href="/manage_services">Manage service pricing</a></>}/>
     <section className="section-card"><div className="section-title"><div><span className="section-index">01</span><div><h2>Create user account</h2><p>Administrators create accounts and reset passwords</p></div></div></div><form action="/admin/add_user" method="post" onSubmit={onSubmit} className="portal-form"><FormField label="Username" name="username" maxLength="64" required/><FormField label="Full name" name="name" maxLength="120" required/><FormField label="Password" name="password" type="password" required/><label>Role<select name="role"><option value="cashier">Cashier / Front Desk</option><option value="admin">Administrator</option></select></label><button className="primary-button">Create user <Plus size={15}/></button></form></section>
-    <section className="section-card"><div className="section-title"><div><span className="section-index">02</span><div><h2>System users</h2><p>{data.users.length} active account(s)</p></div></div></div><div className="user-grid">{data.users.map((account)=><article className="user-card" key={account.username}><header><div className="avatar">{account.name.slice(0,1).toUpperCase()}</div><div><strong>{account.name}</strong><small>{account.username} · {account.role}</small></div></header><form action={`/admin/users/${encodeURIComponent(account.username)}/update`} method="post" onSubmit={onSubmit} className="stack-form"><input name="username" defaultValue={account.username} maxLength="64" required/><input name="name" defaultValue={account.name} maxLength="120" required/><select name="role" defaultValue={account.role}><option value="cashier">Cashier</option><option value="admin">Administrator</option></select><button className="secondary-button">Save details</button></form><form action={`/admin/users/${encodeURIComponent(account.username)}/password`} method="post" onSubmit={onSubmit} className="row-actions"><input name="password" type="password" minLength="8" placeholder="New password" required/><button className="text-button success-text">Change password</button></form><form action={`/admin/users/${encodeURIComponent(account.username)}/delete`} method="post" onSubmit={(event)=>{if(account.username===user){event.preventDefault();return;} if(!window.confirm(`Delete ${account.username}?`)) event.preventDefault(); else onSubmit(event);}}><button className="text-button danger-text" disabled={account.username===user}>Delete {account.username===user?'(current user)':'user'}</button></form></article>)}</div></section>
+    <section className="section-card"><div className="section-title"><div><span className="section-index">02</span><div><h2>M-Pesa settings</h2><p>The Paybill number printed on guest bills and payment receipts</p></div></div></div><form action="/admin/mpesa" method="post" onSubmit={onSubmit} className="portal-form"><FormField label="M-Pesa Paybill number" name="mpesa_paybill" defaultValue={data.mpesa_paybill || ''} pattern="[0-9]{3,10}" inputMode="numeric" maxLength="10" required/><button className="primary-button">Save Paybill</button></form></section>
+    <section className="section-card"><div className="section-title"><div><span className="section-index">03</span><div><h2>System users</h2><p>{data.users.length} active account(s)</p></div></div></div><div className="user-grid">{data.users.map((account)=><article className="user-card" key={account.username}><header><div className="avatar">{account.name.slice(0,1).toUpperCase()}</div><div><strong>{account.name}</strong><small>{account.username} · {account.role}</small></div></header><form action={`/admin/users/${encodeURIComponent(account.username)}/update`} method="post" onSubmit={onSubmit} className="stack-form"><input name="username" defaultValue={account.username} maxLength="64" required/><input name="name" defaultValue={account.name} maxLength="120" required/><select name="role" defaultValue={account.role}><option value="cashier">Cashier</option><option value="admin">Administrator</option></select><button className="secondary-button">Save details</button></form><form action={`/admin/users/${encodeURIComponent(account.username)}/password`} method="post" onSubmit={onSubmit} className="row-actions"><input name="password" type="password" minLength="8" placeholder="New password" required/><button className="text-button success-text">Change password</button></form><form action={`/admin/users/${encodeURIComponent(account.username)}/delete`} method="post" onSubmit={(event)=>{if(account.username===user){event.preventDefault();return;} if(!window.confirm(`Delete ${account.username}?`)) event.preventDefault(); else onSubmit(event);}}><button className="text-button danger-text" disabled={account.username===user}>Delete {account.username===user?'(current user)':'user'}</button></form></article>)}</div></section>
     <section className="section-card danger-card"><div className="section-title"><div><span className="section-index">!</span><div><h2>Clear operational data</h2><p>This permanently removes sales, procurement documents and receipts, inventory, fixed-asset records, recovery receivables, asset-transfer, attendance, and staff records.</p></div></div></div><div className="danger-content"><p><strong>Retained:</strong> administrator and other user accounts, service pricing, supplier master data, store locations, and department settings.</p><form action="/admin/clear-operational-data" method="post" onSubmit={(event)=>{if(!window.confirm('Permanently clear all operational records? User accounts, service pricing, suppliers, store locations, and departments will be retained. This cannot be undone.')){event.preventDefault();return;} onSubmit(event);}} className="portal-form"><FormField label="Your current administrator password" name="current_password" type="password" autoComplete="current-password" required/><button className="danger-button" type="submit">Clear operational data</button></form></div></section>
+  </section>;
+}
+
+function InventoryImportPage({ role, navigate }) {
+  const [file, setFile] = useState(null);
+  const [preview, setPreview] = useState(null);
+  const [actions, setActions] = useState({});
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [result, setResult] = useState(null);
+
+  if (role !== 'admin') {
+    return <section className="page-content"><PortalHeader title="Import store items" description="Administrator access is required." actions={<a className="secondary-button" href="/inventory">Back to inventory</a>} /><section className="section-card"><p className="muted" style={{ padding: 18 }}>Only administrators can import store items.</p></section></section>;
+  }
+
+  const upload = async (event) => {
+    event.preventDefault();
+    if (!file) {
+      setError('Choose an Excel file first.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setResult(null);
+    const body = new FormData();
+    body.append('file', file);
+    try {
+      const response = await fetch('/inventory/import/preview', { method: 'POST', body, credentials: 'same-origin' });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error || 'Unable to read the file.');
+      setPreview(payload);
+      setActions(Object.fromEntries(payload.rows.map((row) => [row.row, row.action])));
+    } catch (loadError) {
+      setError(loadError.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const apply = async () => {
+    if (!preview) return;
+    setBusy(true);
+    setError('');
+    try {
+      const response = await fetch('/inventory/import/apply', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: preview.token, actions })
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error || 'Unable to apply the import.');
+      setResult(payload);
+      setPreview(null);
+      setFile(null);
+    } catch (loadError) {
+      setError(loadError.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return <section className="page-content import-page">
+    <PortalHeader title="Import store items" description="Download the template, fill it in, preview differences, then apply only what you approve." actions={<a className="secondary-button" href="/inventory">Back to inventory</a>} />
+    <section className="section-card">
+      <div className="section-title"><div><span className="section-index">01</span><div><h2>Download the template</h2><p>Use the Items sheet. The Instructions and Example sheets are there to help.</p></div></div><a className="primary-button" href="/inventory/import/template"><ArrowDownToLine size={16} /> Download Excel template</a></div>
+      <div className="import-notes"><p>Required fields: Item Name and Category. Unit, purchase unit, opening stock, reorder level, and item type use defaults when blank.</p><p>Existing item names are matched automatically. You can skip them or choose Update for each one.</p></div>
+    </section>
+    <section className="section-card">
+      <div className="section-title"><div><span className="section-index">02</span><div><h2>Upload and preview</h2><p>Nothing is saved until you apply the reconciliation.</p></div></div></div>
+      <form onSubmit={upload} className="import-upload">
+        <label>Excel file<input type="file" accept=".xlsx" onChange={(event) => setFile(event.target.files?.[0] || null)} /></label>
+        <button className="primary-button" type="submit" disabled={busy || !file}>{busy ? 'Reading file…' : 'Preview import'}</button>
+      </form>
+      {error && <div className="alert alert-error import-alert" role="alert">{error}</div>}
+    </section>
+    {preview && <section className="section-card">
+      <div className="section-title"><div><span className="section-index">03</span><div><h2>Reconcile</h2><p>Review new items, existing items, differences, and errors before applying.</p></div></div></div>
+      <div className="import-summary-grid">
+        <div><span>New items</span><strong>{preview.summary.new}</strong></div>
+        <div><span>Existing items</span><strong>{preview.summary.existing}</strong></div>
+        <div><span>Errors</span><strong>{preview.summary.errors}</strong></div>
+      </div>
+      <div className="table-wrap"><table><thead><tr><th>Row</th><th>Item</th><th>Type / stock</th><th>Reconciliation</th><th>Action</th></tr></thead><tbody>
+        {preview.rows.map((row) => <tr key={row.row}>
+          <td>{row.row}</td>
+          <td><strong>{row.name}</strong><small>{row.category}</small></td>
+          <td>{row.type}<small>{row.stock} opening</small></td>
+          <td>
+            {row.status === 'error' ? <span className="import-status import-error">Needs attention</span> : row.status === 'existing' ? <span className="import-status import-existing">Existing item</span> : <span className="import-status import-new">New item</span>}
+            {row.differences?.length > 0 && <div className="import-differences">{row.differences.map((difference) => <p key={difference.field}><strong>{difference.field}</strong>: {difference.current} → {difference.incoming}</p>)}</div>}
+            {row.errors?.length > 0 && <div className="import-errors">{row.errors.map((message) => <p key={message}>{message}</p>)}</div>}
+          </td>
+          <td>{row.status === 'error' ? <span className="muted">Fix and re-upload</span> : <select value={actions[row.row] || row.action} onChange={(event) => setActions({ ...actions, [row.row]: event.target.value })}><option value="skip">Skip</option>{row.status === 'new' ? <option value="create">Create</option> : <option value="update">Update</option>}</select>}</td>
+        </tr>)}
+      </tbody></table></div>
+      <div className="import-actions"><button className="primary-button" type="button" onClick={apply} disabled={busy}>{busy ? 'Applying…' : 'Apply selected rows'}</button><span className="muted">Existing items keep their current stock. Only new items use opening stock.</span></div>
+    </section>}
+    {result && <section className="section-card">
+      <div className="section-title"><div><span className="section-index">04</span><div><h2>Import result</h2><p>Created {result.created}, updated {result.updated}, skipped {result.skipped}.</p></div></div><a className="secondary-button" href="/inventory">Return to inventory</a></div>
+      {result.errors?.length > 0 && <div className="import-errors">{result.errors.map((item) => <p key={`${item.row}-${item.message}`}>Row {item.row} · {item.name}: {item.message}</p>)}</div>}
+    </section>}
+  </section>;
+}
+
+function BillSearchPage() {
+  const [query, setQuery] = useState('');
+  const [status, setStatus] = useState('');
+  const [date, setDate] = useState('');
+  const [bills, setBills] = useState([]);
+  const [total, setTotal] = useState(0);
+  const [pages, setPages] = useState(1);
+  const [page, setPage] = useState(1);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  const load = async ({ nextPage = 1, nextQuery = query, nextStatus = status, nextDate = date } = {}) => {
+    setLoading(true);
+    setError('');
+    try {
+      const params = new URLSearchParams({ q: nextQuery, status: nextStatus, date: nextDate, page: String(nextPage) });
+      const response = await fetch(`/api/portal/bills?${params}`, { credentials: 'same-origin' });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error || 'Unable to search bills.');
+      setBills(payload.bills || []);
+      setTotal(payload.total || 0);
+      setPages(payload.pages || 1);
+      setPage(payload.page || 1);
+    } catch (loadError) {
+      setError(loadError.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => { load(); }, []);
+
+  const submit = (event) => {
+    event.preventDefault();
+    load({ nextPage: 1, nextQuery: query, nextStatus: status, nextDate: date });
+  };
+
+  const clear = () => {
+    setQuery('');
+    setStatus('');
+    setDate('');
+    load({ nextPage: 1, nextQuery: '', nextStatus: '', nextDate: '' });
+  };
+
+  return <section className="page-content bill-search-page">
+    <PortalHeader title="Bill search" description="Search every bill by bill ID, guest, service, reference, date, status, or amount." actions={<a className="secondary-button" href="/billing">New guest bill</a>} />
+    <section className="section-card">
+      <form className="bill-search-bar" onSubmit={submit}>
+        <label className="bill-search-query"><Search size={17}/><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Bill ID, guest, service, reference, or amount" /></label>
+        <label>Status<select value={status} onChange={(event) => setStatus(event.target.value)}><option value="">All statuses</option><option value="Paid">Paid</option><option value="Pending">Pending</option><option value="Void">Void</option></select></label>
+        <label>Bill date<input type="date" value={date} onChange={(event) => setDate(event.target.value)} /></label>
+        <button className="primary-button" type="submit" disabled={loading}>{loading ? 'Searching…' : 'Search'}</button>
+        <button className="secondary-button" type="button" onClick={clear}>Clear</button>
+      </form>
+      {error && <div className="alert alert-error" role="alert">{error}</div>}
+      <div className="bill-search-summary"><strong>{loading ? 'Searching…' : `${total} bill${total === 1 ? '' : 's'} found`}</strong><span className="muted">Page {page} of {pages}</span></div>
+      <DataTable headers={['Bill', 'Date', 'Guest', 'Service', 'Amount', 'Status', 'Payment', 'Action']} empty="No bills match this search.">
+        {bills.map((bill) => <tr key={bill.id}><td className="mono"><a className="text-button" href={`/invoice/${bill.id}`}>{bill.id}</a></td><td>{bill.date}</td><td>{bill.customer_name}</td><td>{bill.service_summary}</td><td>{currency.format(Number(bill.amount))}</td><td><Status value={bill.status}/></td><td>{bill.payment_method}<small>{bill.reference}</small></td><td><a className="text-button success-text" href={`/invoice/${bill.id}`}>Open invoice</a></td></tr>)}
+      </DataTable>
+      <div className="bill-search-pagination"><button type="button" className="secondary-button" disabled={loading || page <= 1} onClick={() => load({ nextPage: page - 1, nextQuery: query, nextStatus: status, nextDate: date })}>Previous</button><span className="muted">Page {page} of {pages}</span><button type="button" className="secondary-button" disabled={loading || page >= pages} onClick={() => load({ nextPage: page + 1, nextQuery: query, nextStatus: status, nextDate: date })}>Next</button></div>
+    </section>
+  </section>;
+}
+
+const BILLING_DRAFT_KEY = 'tgc_billing_draft';
+
+function readBillingDraft() {
+  try {
+    const raw = window.sessionStorage.getItem(BILLING_DRAFT_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch (error) {
+    return {};
+  }
+}
+
+function BillingPage({ data, onSubmit, navigate }) {
+  const [savedDraft] = useState(() => readBillingDraft());
+  const [lines, setLines] = useState(savedDraft.lines || []);
+  const [query, setQuery] = useState(savedDraft.query || '');
+  const [category, setCategory] = useState(savedDraft.category || 'ALL');
+  const [guestName, setGuestName] = useState(savedDraft.guestName || '');
+  const [guestPax, setGuestPax] = useState(savedDraft.guestPax || '1');
+  const [customAccount, setCustomAccount] = useState(savedDraft.customAccount || '');
+
+  useEffect(() => {
+    const draft = { guestName, guestPax, customAccount, lines, query, category };
+    try {
+      window.sessionStorage.setItem(BILLING_DRAFT_KEY, JSON.stringify(draft));
+    } catch (error) {
+      // Storage can be unavailable in private mode. The page still works.
+    }
+  }, [guestName, guestPax, customAccount, lines, query, category]);
+
+  useEffect(() => {
+    if (!data) return;
+    setLines((current) => current.map((line) => {
+      if (line.kind === 'inventory') {
+        const item = (data.items || []).find((entry) => `inventory:${entry.id}` === line.key);
+        if (!item) return null;
+        const stock = Number(item.current_stock);
+        if (stock <= 0) return null;
+        return {
+          ...line,
+          name: item.name,
+          category: item.category,
+          unit: item.unit_of_measure,
+          price: Number(item.billing_price),
+          stock,
+          quantity: Math.min(Math.max(1, line.quantity), stock)
+        };
+      }
+      const service = (data.services || []).find((entry) => `service:${entry.name}` === line.key);
+      const perGuest = Boolean(service.charge_per_guest);
+      return service ? {
+        ...line,
+        name: service.name,
+        category: 'Services',
+        price: Number(service.price),
+        perGuest,
+        quantity: perGuest ? Math.max(1, Number(guestPax) || 1) : line.quantity
+      } : null;
+    }).filter(Boolean));
+  }, [data]);
+
+  useEffect(() => {
+    const pax = Math.max(1, Math.min(100000, Number(guestPax) || 1));
+    setLines((current) => current.map((line) =>
+      line.kind === 'service' && line.perGuest
+        ? { ...line, quantity: pax }
+        : line
+    ));
+  }, [guestPax]);
+
+  if (!data) return <div className="loading">Loading guest billing…</div>;
+
+  const clearDraft = () => {
+    setLines([]);
+    setQuery('');
+    setCategory('ALL');
+    setGuestName('');
+    setGuestPax('1');
+    setCustomAccount('');
+    try { window.sessionStorage.removeItem(BILLING_DRAFT_KEY); } catch (error) { /* ignore */ }
+  };
+
+  const catalog = [
+    ...(data.services || []).map((service) => ({
+      key: `service:${service.name}`,
+      kind: 'service',
+      ref: service.name,
+      name: service.name,
+      category: 'Services',
+      unit: 'unit',
+      price: Number(service.price),
+      stock: null,
+      perGuest: Boolean(service.charge_per_guest)
+    })),
+    ...(data.items || []).map((item) => ({
+      key: `inventory:${item.id}`,
+      kind: 'inventory',
+      ref: String(item.id),
+      name: item.name,
+      category: item.category,
+      unit: item.unit_of_measure,
+      price: Number(item.billing_price),
+      stock: Number(item.current_stock)
+    }))
+  ];
+  const categories = ['ALL', ...Array.from(new Set(catalog.map((entry) => entry.category)))];
+  const visibleCatalog = catalog.filter((entry) =>
+    (category === 'ALL' || entry.category === category)
+    && `${entry.name} ${entry.category}`.toLowerCase().includes(query.toLowerCase())
+  );
+  const addLine = (entry) => {
+    if (entry.kind === 'inventory' && entry.stock <= 0) return;
+    const pax = Math.max(1, Math.min(100000, Number(guestPax) || 1));
+    setLines((current) => {
+      const existing = current.find((line) => line.key === entry.key);
+      if (existing) {
+        if (entry.perGuest) return current;
+        if (entry.kind === 'inventory' && existing.quantity >= entry.stock) return current;
+        return current.map((line) => line.key === entry.key ? { ...line, quantity: line.quantity + 1 } : line);
+      }
+      return [...current, { ...entry, quantity: entry.perGuest ? pax : 1, custom: '' }];
+    });
+  };
+  const updateQuantity = (key, value) => setLines((current) => current.map((line) => {
+    if (line.key !== key || line.perGuest) return line;
+    const max = line.kind === 'inventory' ? line.stock : 100000;
+    const parsed = Number(value);
+    const quantity = Math.max(1, Math.min(max, Number.isFinite(parsed) ? Math.floor(parsed) : 1));
+    return { ...line, quantity };
+  }));
+  const updateCustom = (key, value) => setLines((current) => current.map((line) => line.key === key ? { ...line, custom: value } : line));
+  const removeLine = (key) => setLines((current) => current.filter((line) => line.key !== key));
+  const lineAmount = (line) => line.custom ? Number(line.custom) : line.price * line.quantity;
+  const total = lines.reduce((sum, line) => sum + (Number.isFinite(lineAmount(line)) ? lineAmount(line) : 0), 0);
+
+  return <section className="page-content billing-page">
+    <PortalHeader title="Guest billing" description="Build one bill from services and billable store items. Stock is checked and deducted when the bill is created." actions={<button className="secondary-button" onClick={() => navigate('/')}>Back to overview</button>} />
+    <form action="/create_bill" method="post" onSubmit={onSubmit} className="billing-page-form">
+      <div className="billing-page-grid">
+        <div className="billing-page-main">
+          <section className="section-card">
+            <div className="section-title"><div><span className="section-index">01</span><div><h2>Guest details</h2><p>Who is being billed and how they will pay</p></div></div></div>
+            <div className="billing-details-grid">
+              <label>Guest or customer name<input name="customer_name" maxLength="120" value={guestName} onChange={(event) => setGuestName(event.target.value)} required placeholder="Guest name" /></label>
+              <label>Guests or pax<input name="guest_pax" type="number" min="1" step="1" value={guestPax} onChange={(event) => setGuestPax(event.target.value)} required /><small className="field-hint">Guest count printed on the bill. Per-guest services use this automatically.</small></label>
+              <label>Custom M-Pesa account (optional)<input name="mpesa_account" maxLength="50" value={customAccount} onChange={(event) => setCustomAccount(event.target.value)} placeholder="Use service or item account" /></label>
+            </div>
+          </section>
+
+          <section className="section-card">
+            <div className="section-title"><div><span className="section-index">02</span><div><h2>Item catalogue</h2><p>Services and billable store items</p></div></div><label className="catalog-search"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search items" /></label></div>
+            <div className="catalog-filters">{categories.map((name) => <button key={name} type="button" className={category === name ? 'catalog-filter-current' : ''} onClick={() => setCategory(name)}>{name}</button>)}</div>
+            <div className="catalog-grid">
+              {visibleCatalog.length ? visibleCatalog.map((entry) => <article className={`catalog-card ${entry.kind === 'inventory' && entry.stock <= 0 ? 'catalog-card-unavailable' : ''}`} key={entry.key}>
+                <div className="catalog-card-top"><span className="catalog-kind">{entry.kind === 'inventory' ? 'Store item' : entry.perGuest ? 'Per guest' : 'Flat rate'}</span><strong>{currency.format(entry.price)}</strong></div>
+                <h3>{entry.name}</h3>
+                <p>{entry.category}{entry.kind === 'inventory' ? ` · ${entry.stock} ${entry.unit} available` : ''}</p>
+                <button type="button" className="secondary-button" disabled={entry.kind === 'inventory' && entry.stock <= 0} onClick={() => addLine(entry)}>{entry.kind === 'inventory' && entry.stock <= 0 ? 'Out of stock' : 'Add to bill'}</button>
+              </article>) : <p className="muted catalog-empty">No matching items. Set a guest billing price on a store item to add it here.</p>}
+            </div>
+          </section>
+
+          <section className="section-card">
+            <div className="section-title"><div><span className="section-index">03</span><div><h2>Bill lines</h2><p>Per-guest services follow the guest pax. Flat fees and store items use their own quantity.</p></div></div></div>
+            {lines.length ? <div className="billing-line-list">{lines.map((line) => <div className="billing-line-row" key={line.key}>
+              <input type="hidden" name="line_kind[]" value={line.kind} />
+              <input type="hidden" name="line_ref[]" value={line.ref} />
+              <div><strong>{line.name}</strong><small>{line.kind === 'inventory' ? `${line.stock} ${line.unit} available` : line.perGuest ? 'Per guest' : 'Flat rate'}</small></div>
+              {line.kind === 'service' && line.perGuest ? <div className="billing-qty-fixed"><span>Qty billed</span><strong>{line.quantity} pax</strong><input type="hidden" name="quantity[]" value={line.quantity} /></div> : <label>Qty billed<input name="quantity[]" type="number" min="1" max={line.kind === 'inventory' ? line.stock : 100000} step="1" value={line.quantity} onChange={(event) => updateQuantity(line.key, event.target.value)} required /></label>}
+              <label>Custom amount<input name="custom_amount[]" type="number" min="0.01" step="0.01" value={line.custom} onChange={(event) => updateCustom(line.key, event.target.value)} placeholder="Standard" /></label>
+              <strong>{currency.format(lineAmount(line))}</strong>
+              <button type="button" className="text-button danger-text" onClick={() => removeLine(line.key)}>Remove</button>
+            </div>)}</div> : <p className="muted billing-empty">Add a service or store item to start the bill.</p>}
+          </section>
+        </div>
+
+        <aside className="billing-summary section-card">
+          <div className="section-title"><div><span className="section-index">04</span><div><h2>Bill summary</h2><p>{lines.length} line{lines.length === 1 ? '' : 's'}</p></div></div></div>
+          <div className="billing-summary-body">
+            <div><span>Items</span><strong>{lines.length}</strong></div>
+            <div className="billing-summary-total"><span>Total</span><strong>{currency.format(total)}</strong></div>
+            <button className="primary-button" type="submit" disabled={!lines.length}>Create bill <CircleDollarSign size={16} /></button>
+            <button className="secondary-button" type="button" onClick={() => navigate('/')}>Cancel</button>
+            {(guestName || lines.length || customAccount) && <button className="text-button danger-text" type="button" onClick={clearDraft}>Clear draft</button>}
+            <p className="muted">Draft saved on this device. Stock is deducted when the bill is created. Voiding a pending bill restores it.</p>
+          </div>
+        </aside>
+      </div>
+    </form>
+
+    <section className="section-card">
+      <div className="section-title"><div><span className="section-index">05</span><div><h2>Recent bills</h2><p>Latest guest bills across services and store items</p></div></div></div>
+      <DataTable headers={['Bill', 'Guest', 'Services', 'Guests', 'Amount', 'Status']}>
+        {data.transactions.length ? data.transactions.map((transaction) => <tr key={transaction.id}><td><a className="text-button" href={`/invoice/${transaction.id}`}>{transaction.id}</a><small>{transaction.date}</small></td><td>{transaction.customer_name}</td><td>{transaction.service_summary}</td><td>{transaction.guest_pax || 1}</td><td>{currency.format(Number(transaction.amount))}</td><td><Status value={transaction.status} /></td></tr>) : <EmptyRow columns={6} text="No guest bills yet." />}
+      </DataTable>
+    </section>
   </section>;
 }
 
 function ServicesPage({ data, onSubmit }) {
   if (!data) return <div className="loading">Loading service rates…</div>;
   return <section className="page-content"><PortalHeader title="Service pricing" description="Manage billing categories and unit rates; existing bills retain their recorded amounts." actions={<a className="secondary-button" href="/">Back to overview</a>}/>
-    <section className="section-card"><div className="section-title"><div><span className="section-index">01</span><div><h2>Add service</h2><p>New services become available in the guest billing form. The account number is shown on M-Pesa payment instructions.</p></div></div></div><form action="/manage_services" method="post" onSubmit={onSubmit} className="portal-form"><input type="hidden" name="action" value="add"/><FormField label="Service name" name="service_name" maxLength="100" required/><FormField label="Account number" name="account_number" maxLength="50" placeholder="e.g. GUEST"/><FormField label="Price per unit (KSh)" name="price" type="number" min="0.01" step="0.01" required/><button className="primary-button"><Plus size={15}/> Add service</button></form></section>
-    <section className="section-card"><div className="section-title"><div><span className="section-index">02</span><div><h2>Active service rates</h2><p>Leave the account number blank to use the bill number on the payment instruction.</p></div></div></div><div className="service-list">{data.services.map((service)=><div className="service-row" key={service.name}><form action="/manage_services" method="post" onSubmit={onSubmit}><input type="hidden" name="action" value="update"/><input type="hidden" name="old_name" value={service.name}/><input name="new_name" defaultValue={service.name} maxLength="100" required aria-label={`Service name for ${service.name}`}/><input name="account_number" defaultValue={service.account_number || ''} maxLength="50" placeholder="Account no." aria-label={`M-Pesa account number for ${service.name}`}/><input name="price" type="number" min="0" step="0.01" defaultValue={service.price} required aria-label={`Price for ${service.name}`}/><button className="secondary-button">Save</button></form><form action="/manage_services" method="post" onSubmit={(event)=>{if(!window.confirm(`Remove ${service.name} from future billing choices?`)) event.preventDefault(); else onSubmit(event);}}><input type="hidden" name="action" value="delete"/><input type="hidden" name="service_name" value={service.name}/><button className="text-button danger-text">Delete</button></form></div>)}</div></section>
+    <section className="section-card"><div className="section-title"><div><span className="section-index">01</span><div><h2>Add service</h2><p>New services become available in the guest billing form. The account number is shown on M-Pesa payment instructions.</p></div></div></div><form action="/manage_services" method="post" onSubmit={onSubmit} className="portal-form"><input type="hidden" name="action" value="add"/><FormField label="Service name" name="service_name" maxLength="100" required/><FormField label="Account number" name="account_number" maxLength="50" placeholder="e.g. GUEST"/><FormField label="Price per unit (KSh)" name="price" type="number" min="0.01" step="0.01" required/><label className="service-per-guest"><input type="checkbox" name="charge_per_guest"/> Charge per guest</label><button className="primary-button"><Plus size={15}/> Add service</button></form></section>
+    <section className="section-card"><div className="section-title"><div><span className="section-index">02</span><div><h2>Active service rates</h2><p>Leave the account number blank to use the bill number on the payment instruction.</p></div></div></div><div className="service-list">{data.services.map((service)=><div className="service-row" key={service.name}><form action="/manage_services" method="post" onSubmit={onSubmit}><input type="hidden" name="action" value="update"/><input type="hidden" name="old_name" value={service.name}/><label>Service name<input name="new_name" defaultValue={service.name} maxLength="100" required aria-label={`Service name for ${service.name}`}/></label><label>Account number<input name="account_number" defaultValue={service.account_number || ''} maxLength="50" placeholder="e.g. GUEST" aria-label={`M-Pesa account number for ${service.name}`}/></label><label>Price (KSh)<input name="price" type="number" min="0" step="0.01" defaultValue={service.price} required aria-label={`Price for ${service.name}`}/></label><label className="service-per-guest"><input type="checkbox" name="charge_per_guest" defaultChecked={service.charge_per_guest}/> Per guest</label><button className="secondary-button">Save</button></form><form action="/manage_services" method="post" onSubmit={(event)=>{if(!window.confirm(`Remove ${service.name} from future billing choices?`)) event.preventDefault(); else onSubmit(event);}}><input type="hidden" name="action" value="delete"/><input type="hidden" name="service_name" value={service.name}/><button className="text-button danger-text">Delete</button></form></div>)}</div></section>
   </section>;
 }
 
 function TransfersPage({ data, role, user, onSubmit }) {
-  const [rows, setRows] = useState([{id:0}]);
+  const [rows, setRows] = useState([{ id: 0 }]);
+  const [originName, setOriginName] = useState('');
+  const [view, setView] = useState('dispatch');
+  const [returnTransferId, setReturnTransferId] = useState(null);
+  const [returnRows, setReturnRows] = useState([]);
+  const [returnNotes, setReturnNotes] = useState('');
+  const [recoveryTransferId, setRecoveryTransferId] = useState(null);
+
   if (!data) return <div className="loading">Loading asset transfer register…</div>;
-  return <section className="page-content"><PortalHeader title="Asset transfers & reconciliation" description="Inter-department dispatch, return inspection, and discrepancy recovery" actions={<a href="/expenses" className="secondary-button">Procurement & recovery</a>}/>
-    <div className="metric-grid"><Metric icon={ArrowLeftRight} color="blue" label="Active transfers" value={data.active_count} detail="Currently in transit / assigned"/><Metric icon={Activity} color="red" label="Overdue / discrepancies" value={data.overdue_count+data.discrepancy_count} detail="Requires follow-up"/><Metric icon={ClipboardList} color="green" label="Tracked movements" value={data.transfers.length} detail="All recorded dispatches"/><Metric icon={CircleDollarSign} color="amber" label="Recovery cases" value={data.transfers.filter((t)=>t.recovery_bill_id||t.recovery_receivable_id).length} detail="Recovery receivables linked"/></div>
-    <section className="section-card"><div className="section-title"><div><span className="section-index">01</span><div><h2>Log a multi-item transfer</h2><p>Record custody and expected return date before dispatch</p></div></div></div>{role==='admin'?<form action="/create_transfer" method="post" onSubmit={onSubmit} className="transfer-form"><div className="transfer-items"><div className="section-title"><strong>Items</strong><button type="button" className="secondary-button" onClick={()=>setRows([...rows,{id:Date.now()}])}><Plus size={14}/> Add item</button></div>{rows.map((row,index)=><div className="portal-form transfer-item" key={row.id}><label>Durable item<select name="item_id[]" required defaultValue=""><option value="">Select durable item</option>{data.inventory_items.filter((item)=>item.is_active).map((item)=><option key={item.id} value={item.id}>{item.name} ({item.current_stock} {item.unit_of_measure} available)</option>)}</select></label><FormField label="Quantity" name="qty_sent[]" type="number" min="0.001" step="0.001" defaultValue="1" required/>{rows.length>1&&<button type="button" className="text-button danger-text" onClick={()=>setRows(rows.filter((item)=>item.id!==row.id))}>Remove</button>}</div>)}</div><div className="portal-form"><FormField label="Origin" name="origin" defaultValue="Main Store" required/><FormField label="Destination" name="destination" required/><label>Destination department<select name="department_id" required><option value="">Select department</option>{data.departments.map((dept)=><option key={dept.id} value={dept.id}>{dept.name}</option>)}</select></label><FormField label="Requested by" name="requested_by" required/><FormField label="Custodian / transporter" name="custodian" required/><FormField label="Expected return date" name="return_date" type="date" required/><button className="primary-button">Generate dispatch slip</button></div></form>:<p className="muted">An administrator must authorize dispatches.</p>}</section>
-    <section className="section-card"><div className="section-title"><div><span className="section-index">02</span><div><h2>Transfer register & return reconciliation</h2><p>When recording a return, enter the good and damaged quantity for each item</p></div></div></div><DataTable headers={['Reference and slips','Items and route','Accountability','Status and due date','Return inspection']}>{data.transfers.map((transfer)=><tr key={transfer.id}><td className="item-cell"><strong>{transfer.id}</strong><small>{transfer.date_sent}</small><RowActionMenu label="Slips"><a className="menu-item" href={`/transfer_slip/${transfer.id}`} target="_blank" rel="noreferrer">Dispatch slip</a>{['Fully Returned','Discrepancy','Resolved & Paid'].includes(transfer.status)&&<a className="menu-item" href={`/transfer_return_slip/${transfer.id}`} target="_blank" rel="noreferrer">Return slip</a>}</RowActionMenu></td><td>{transfer.items.map((item)=><div key={item.name}><strong>{item.name}</strong> · sent {item.sent}, good {item.returned_good}, damaged {item.damaged}, missing {item.missing}</div>)}<small>{transfer.origin} → {transfer.destination}</small></td><td>Requester: {transfer.requested_by}<br/>Custodian: {transfer.custodian}<br/>Authorized: {transfer.approved_by||'—'}<br/>Reconciled: {transfer.reconciled_by||'—'}</td><td><Status value={transfer.status}/><small className={transfer.is_overdue?'rejection-note':''}>Due {transfer.return_date}{transfer.is_overdue?' · OVERDUE':''}</small>{transfer.discrepancy_notes&&transfer.discrepancy_notes!=='N/A'&&<small className="rejection-note">{transfer.discrepancy_notes}</small>}</td><td>{['Fully Returned','Resolved & Paid'].includes(transfer.status)?<>Reconciled{transfer.recovery_receivable_id&&<small>Receivable: {transfer.recovery_receivable_id}</small>}{transfer.recovery_bill_id&&<small>Legacy recovery: {transfer.recovery_bill_id}</small>}</>:role==='admin'&&transfer.approved_by!==user&&transfer.reconciled_by!==user?<form action={`/return_transfer/${transfer.id}`} method="post" onSubmit={onSubmit} className="stack-form">{transfer.items.map((item,index)=><div key={item.name}><strong>{item.name} (sent {item.sent})</strong><input name={`good_${index}`} type="number" min="0" step="0.001" max={item.sent} defaultValue={item.returned_good} placeholder="Good"/><input name={`damaged_${index}`} type="number" min="0" step="0.001" max={item.sent} defaultValue={item.damaged} placeholder="Damaged"/></div>)}<input name="discrepancy_notes" placeholder="Explain discrepancy"/><button className="secondary-button">Record return</button></form>:<span className="muted">Different administrator required</span>}{transfer.status==='Discrepancy'&&!transfer.recovery_bill_id&&!transfer.recovery_receivable_id&&role==='admin'&&transfer.reconciled_by!==user&&<form action={`/create_recovery_bill/${transfer.id}`} method="post" onSubmit={onSubmit} className="stack-form">{transfer.items.filter((item)=>item.damaged||item.missing).map((item)=><div key={item.name}><strong>{item.name}</strong> · {item.damaged+item.missing} affected · {item.recovery_value ? currency.format(Number(item.recovery_value)) : 'cost missing'}</div>)}<button className="text-button danger-text">Raise recovery receivable</button></form>}</td></tr>)}</DataTable></section>
+
+  const defaultOrigin = (data.locations || []).find((location) => location.name === 'Main Store')?.name || (data.locations || [])[0]?.name || '';
+  const selectedOrigin = originName || defaultOrigin;
+  const originLocation = (data.locations || []).find((location) => location.name === selectedOrigin);
+  const availableTransferItems = (data.inventory_items || []).filter((item) => {
+    if (!item.is_active) return false;
+    if (!originLocation) return true;
+    return Number(item.location_balances?.[String(originLocation.id)] || 0) > 0;
+  });
+  const activeTransfers = data.transfers.filter((transfer) => ['Active', 'Discrepancy'].includes(transfer.status));
+  const historyTransfers = data.transfers.filter((transfer) => !['Active', 'Discrepancy'].includes(transfer.status));
+  const returnTransfer = data.transfers.find((transfer) => transfer.id === returnTransferId);
+  const recoveryTransfer = data.transfers.find((transfer) => transfer.id === recoveryTransferId);
+  const returnHasDiscrepancy = returnRows.some((row) => Number(row.sent) - Number(row.good || 0) - Number(row.damaged || 0) > 0 || Number(row.damaged || 0) > 0);
+  const returnQuantityInvalid = returnRows.some((row) => {
+    const good = Number(row.good || 0);
+    const damaged = Number(row.damaged || 0);
+    return good < 0 || damaged < 0 || good + damaged > Number(row.sent);
+  });
+  const returnNotesMissing = returnHasDiscrepancy && !returnNotes.trim();
+  const returnInvalid = returnQuantityInvalid || returnNotesMissing;
+
+  const openReturn = (transfer) => {
+    setReturnTransferId(transfer.id);
+    setReturnRows(transfer.items.map((item, index) => ({
+      index,
+      name: item.name,
+      sent: Number(item.sent),
+      good: Number(item.returned_good || 0),
+      damaged: Number(item.damaged || 0)
+    })));
+    setReturnNotes('');
+  };
+  const updateReturn = (index, field, value) => setReturnRows((current) => current.map((row) => {
+    if (row.index !== index) return row;
+    const next = { ...row, [field]: value };
+    const sent = Number(row.sent);
+    let good = Math.max(0, Math.min(sent, Number(next.good) || 0));
+    let damaged = Math.max(0, Math.min(sent, Number(next.damaged) || 0));
+    if (good + damaged > sent) {
+      if (field === 'damaged') {
+        good = Math.max(0, sent - damaged);
+      } else {
+        damaged = Math.max(0, sent - good);
+      }
+    }
+    return { ...next, good, damaged };
+  }));
+  const recoveryItems = (recoveryTransfer?.items || []).filter((item) => Number(item.damaged || 0) + Number(item.missing || 0) > 0);
+  const recoveryTotal = recoveryItems.reduce((sum, item) => sum + Number(item.recovery_value || 0), 0);
+
+  const transferCard = (transfer) => <article className="transfer-card" key={transfer.id}>
+    <header className="transfer-card-head">
+      <div className="transfer-identity"><span className="type-pill">Asset transfer</span><strong>{transfer.id}</strong><small>{transfer.date_sent}</small></div>
+      <div className="transfer-route"><span>{transfer.origin}</span><ArrowLeftRight size={15} /><strong>{transfer.destination}</strong><small>{transfer.department || 'General'} · {transfer.requested_by} → {transfer.custodian}</small></div>
+      <div className="transfer-status"><Status value={transfer.status} />{transfer.is_overdue && <span className="transfer-overdue">Overdue</span>}<small>Due {transfer.return_date}</small></div>
+    </header>
+    <div className="transfer-card-body">
+      <div className="transfer-card-items"><span className="doc-label">Items</span>{transfer.items.map((item) => <div className="transfer-item-line" key={`${transfer.id}-${item.name}`}><strong>{item.name}</strong><span>Sent {item.sent} · Good {item.returned_good} · Damaged {item.damaged} · Missing {item.missing}</span></div>)}</div>
+      <div className="transfer-card-meta"><p>Requester: <strong>{transfer.requested_by}</strong></p><p>Custodian: <strong>{transfer.custodian}</strong></p><p>Approved: <strong>{transfer.approved_by || '—'}</strong></p><p>Reconciled: <strong>{transfer.reconciled_by || '—'}</strong></p>{transfer.discrepancy_notes && transfer.discrepancy_notes !== 'N/A' && <p className="rejection-note">{transfer.discrepancy_notes}</p>}</div>
+    </div>
+    <footer className="transfer-card-foot">
+      <div className="transfer-recovery">{transfer.recovery_receivable_id ? <a className="text-button success-text" href="/recovery_receivables">Receivable {transfer.recovery_receivable_id}</a> : transfer.recovery_bill_id ? <span className="muted">Recovery bill {transfer.recovery_bill_id}</span> : null}</div>
+      <div className="transfer-actions">
+        <RowActionMenu label="Slips" title="Transfer slips"><a className="menu-item" href={`/transfer_slip/${transfer.id}`} target="_blank" rel="noreferrer">Dispatch slip</a>{['Fully Returned', 'Discrepancy', 'Resolved & Paid'].includes(transfer.status) && <a className="menu-item" href={`/transfer_return_slip/${transfer.id}`} target="_blank" rel="noreferrer">Return slip</a>}</RowActionMenu>
+        {transfer.status === 'Active' && role === 'admin' && transfer.approved_by !== user && transfer.reconciled_by !== user && <button type="button" className="secondary-button" onClick={() => openReturn(transfer)}>Record return</button>}
+        {transfer.status === 'Active' && role === 'admin' && (transfer.approved_by === user || transfer.reconciled_by === user) && <span className="muted">Different administrator required</span>}
+        {transfer.status === 'Discrepancy' && role === 'admin' && transfer.reconciled_by !== user && !transfer.recovery_receivable_id && !transfer.recovery_bill_id && <button type="button" className="secondary-button" onClick={() => setRecoveryTransferId(transfer.id)}>Raise recovery</button>}
+      </div>
+    </footer>
+  </article>;
+
+  return <section className="page-content">
+    <PortalHeader title="Asset transfers & reconciliation" description="Dispatch durable assets, reconcile returns, and recover shortages or damage." actions={<a href="/expenses" className="secondary-button">Procurement & recovery</a>} />
+    <div className="metric-grid"><Metric icon={ArrowLeftRight} color="blue" label="Active transfers" value={data.active_count} detail="Currently in custody"/><Metric icon={Activity} color="red" label="Overdue / discrepancies" value={data.overdue_count + data.discrepancy_count} detail="Requires follow-up"/><Metric icon={ClipboardList} color="green" label="Tracked movements" value={data.transfers.length} detail="All recorded dispatches"/><Metric icon={CircleDollarSign} color="amber" label="Recovery cases" value={data.transfers.filter((t) => t.recovery_bill_id || t.recovery_receivable_id).length} detail="Receivables linked"/></div>
+    <div className="transfer-view-tabs" role="tablist" aria-label="Asset transfer views">{[['dispatch', 'Dispatch', ''], ['custody', 'Custody', activeTransfers.length], ['history', 'History', historyTransfers.length]].map(([id, label, count]) => <button key={id} type="button" role="tab" aria-selected={view === id} className={view === id ? 'transfer-view-current' : ''} onClick={() => setView(id)}>{label}{count !== '' && <span>{count}</span>}</button>)}</div>
+
+    {view === 'dispatch' && <section className="section-card">
+      <div className="section-title"><div><span className="section-index">01</span><div><h2>Log a multi-item transfer</h2><p>Only items available at the selected origin can be dispatched.</p></div></div></div>
+      {role === 'admin' ? <form action="/create_transfer" method="post" onSubmit={onSubmit} className="transfer-form">
+        <div className="transfer-items"><div className="section-title"><strong>Items</strong><button type="button" className="secondary-button" onClick={() => setRows([...rows, { id: Date.now() }])}><Plus size={14}/> Add item</button></div>
+          {rows.map((row) => <div className="portal-form transfer-item" key={row.id}><label>Durable item<select name="item_id[]" required defaultValue=""><option value="">Select durable item</option>{availableTransferItems.map((item) => { const quantity = Number(item.location_balances?.[String(originLocation?.id)] || 0); return <option key={item.id} value={item.id}>{item.name} ({quantity || item.current_stock} {item.unit_of_measure} at {selectedOrigin || 'origin'})</option>; })}</select></label><FormField label="Quantity" name="qty_sent[]" type="number" min="0.001" step="0.001" defaultValue="1" required/>{rows.length > 1 && <button type="button" className="text-button danger-text" onClick={() => setRows(rows.filter((item) => item.id !== row.id))}>Remove</button>}</div>)}
+        </div>
+        <div className="portal-form"><label>Origin<select name="origin" required value={selectedOrigin} onChange={(event) => { setOriginName(event.target.value); setRows([{ id: Date.now() }]); }}>{(data.locations || []).filter((location) => location.is_active).map((location) => <option key={location.id} value={location.name}>{location.name}</option>)}</select></label><FormField label="Destination" name="destination" required/><label>Destination department (optional)<select name="department_id" defaultValue=""><option value="">No department</option>{data.departments.map((dept) => <option key={dept.id} value={dept.id}>{dept.name}</option>)}</select></label><FormField label="Requested by" name="requested_by" required/><FormField label="Custodian / transporter" name="custodian" required/><FormField label="Expected return date" name="return_date" type="date" min={data.today} required/><button className="primary-button">Generate dispatch slip</button></div>
+      </form> : <p className="muted">An administrator must authorize dispatches.</p>}
+    </section>}
+
+    {view === 'custody' && <section className="section-card">
+      <div className="section-title"><div><span className="section-index">01</span><div><h2>Assets in custody</h2><p>Active transfers and discrepancies awaiting recovery</p></div></div></div>
+      <div className="transfer-list">{activeTransfers.length ? activeTransfers.map(transferCard) : <div className="empty-row">No assets are currently in custody.</div>}</div>
+    </section>}
+
+    {view === 'history' && <section className="section-card">
+      <div className="section-title"><div><span className="section-index">01</span><div><h2>Transfer history</h2><p>Fully returned and resolved transfers</p></div></div></div>
+      <div className="transfer-list">{historyTransfers.length ? historyTransfers.map(transferCard) : <div className="empty-row">No completed transfers yet.</div>}</div>
+    </section>}
+
+    {returnTransfer && <Modal wide title={`Record return — ${returnTransfer.id}`} description="Enter the good and damaged quantity for each item. Missing quantity is calculated." onClose={() => setReturnTransferId(null)}>
+      <form action={`/return_transfer/${returnTransfer.id}`} method="post" onSubmit={onSubmit} className="return-form">
+        <div className="return-lines">{returnRows.map((row) => { const missing = Number(row.sent) - Number(row.good || 0) - Number(row.damaged || 0); return <div className="return-line" key={row.index}><div><strong>{row.name}</strong><small>Sent {row.sent}</small></div><label>Good<input name={`good_${row.index}`} type="number" min="0" max={row.sent} step="0.001" value={row.good} onChange={(event) => updateReturn(row.index, 'good', event.target.value)} required/></label><label>Damaged<input name={`damaged_${row.index}`} type="number" min="0" max={row.sent} step="0.001" value={row.damaged} onChange={(event) => updateReturn(row.index, 'damaged', event.target.value)} required/></label><div className={missing > 0 ? 'return-missing return-missing-alert' : 'return-missing'}><span>Missing</span><strong>{missing > 0 ? missing : 0}</strong></div></div>; })}</div>
+        {returnQuantityInvalid && <div className="alert alert-error" role="alert">Good and damaged quantities cannot exceed the sent quantity.</div>}
+        {returnNotesMissing && <div className="alert alert-error" role="alert">Add a discrepancy note to record damaged or missing items.</div>}
+        <label className={returnNotesMissing ? 'return-notes return-notes-required' : 'return-notes'}>Discrepancy notes{returnHasDiscrepancy ? ' (required)' : ' (optional)'}<input name="discrepancy_notes" maxLength="2000" value={returnNotes} onChange={(event) => setReturnNotes(event.target.value)} placeholder="Explain damage or shortage" required={returnHasDiscrepancy} /></label>
+        <div className="modal-actions full"><button type="button" className="secondary-button" onClick={() => setReturnTransferId(null)}>Cancel</button><button type="submit" className="primary-button" disabled={returnInvalid}>Save return</button></div>
+      </form>
+    </Modal>}
+
+    {recoveryTransfer && <Modal title={`Raise recovery — ${recoveryTransfer.id}`} description="Create a receivable for damaged or missing items." onClose={() => setRecoveryTransferId(null)}>
+      <form action={`/create_recovery_bill/${recoveryTransfer.id}`} method="post" onSubmit={onSubmit} className="return-form">
+        <div className="recovery-summary"><span>Affected items</span>{recoveryItems.map((item) => <div className="transfer-item-line" key={item.name}><strong>{item.name}</strong><span>{Number(item.damaged || 0) + Number(item.missing || 0)} affected · {currency.format(Number(item.recovery_value || 0))}</span></div>)}<div className="recovery-total"><span>Recovery total</span><strong>{currency.format(recoveryTotal)}</strong></div></div>
+        <div className="modal-actions full"><button type="button" className="secondary-button" onClick={() => setRecoveryTransferId(null)}>Cancel</button><button type="submit" className="primary-button">Create receivable</button></div>
+      </form>
+    </Modal>}
   </section>;
 }
 
@@ -718,24 +1351,21 @@ function ProcurementPage({ data, navigate }) {
   </section>;
 }
 
-function LegacyBillImportForm({ services, onSubmit }) {
-  return <section className="section-card">
-    <div className="section-title"><div><span className="section-index">02</span><div><h2>Import pre-system legacy bill</h2><p>Record a historical paid bill against its original business date</p></div></div></div>
-    <form action="/admin/import_legacy_bill" method="post" onSubmit={onSubmit} className="portal-form legacy-import-form">
-      <FormField label="Customer / member name" name="customer_name" maxLength="120" required placeholder="e.g. John Doe" />
-      <label>Category / service<select name="category" required>{(services || []).map((service) => <option key={service}>{service}</option>)}</select></label>
-      <FormField label="Historical date" name="historical_date" type="date" required />
-      <FormField label="Amount (KES)" name="amount" type="number" min="0.01" max="999999999.99" step="0.01" required placeholder="0.00" />
-      <label>Payment method<select name="payment_method" defaultValue="Cash"><option value="Cash">Cash</option><option value="M-Pesa">M-Pesa</option></select></label>
-      <FormField label="Legacy reference / notes" name="reference" maxLength="50" defaultValue="LEGACY-RECORD" />
-      <div className="legacy-form-actions"><button className="primary-button" type="submit">Import historical bill</button></div>
-    </form>
-  </section>;
-}
-
 function SalesAnalyticsPage({ data, role, onSubmit }) {
+  const [billCategory, setBillCategory] = useState('');
+  const [billQuery, setBillQuery] = useState('');
+  const [billPage, setBillPage] = useState(1);
   if (!data) return <div className="loading">Loading sales analytics…</div>;
   const params = new URLSearchParams(window.location.search);
+  const selectedCategory = billCategory ? data.categories?.[billCategory] : null;
+  const selectedBills = selectedCategory ? Array.from(
+    new Map((selectedCategory.transactions || []).map((transaction) => [transaction.id, transaction])).values()
+  ) : [];
+  const filteredBills = selectedBills.filter((transaction) =>
+    `${transaction.id} ${transaction.customer_name} ${transaction.reference} ${transaction.payment_method}`.toLowerCase().includes(billQuery.toLowerCase())
+  );
+  const billPages = Math.max(1, Math.ceil(filteredBills.length / 20));
+  const visibleBills = filteredBills.slice((billPage - 1) * 20, billPage * 20);
   return <section className="page-content">
     <PortalHeader title="Sales & service analytics" description="Daily collections, payment methods, and paid versus pending bills" actions={<a className="secondary-button" href={`/shift_report?date=${data.date}`} target="_blank" rel="noreferrer">Print shift report</a>} />
     <section className="section-card">
@@ -752,21 +1382,39 @@ function SalesAnalyticsPage({ data, role, onSubmit }) {
         <Metric icon={ClipboardList} color="red" label="Pending bills" value={data.pending_bill_count} detail={currency.format(Number(data.pending_bill_total))} />
         <Metric icon={ClipboardList} color="violet" label="Total bills" value={data.total_bill_count} detail="Paid and pending" />
       </div>
-      <DataTable headers={['Category', 'Bills', 'Pax / quantity', 'Paid bills', 'Pending bills', 'M-Pesa', 'Cash', 'Total collected', 'Bill details']}>
+      <DataTable headers={['Category', 'Bills', 'Pax / qty', 'Paid', 'Pending', 'Collected', 'Actions']}>
         {Object.entries(data.categories || {}).map(([category, summary]) => <tr key={category}>
-          <td>{category}</td>
+          <td><strong>{category}</strong></td>
           <td>{summary.count}</td>
           <td>{summary.quantity}</td>
-          <td>{summary.paid_count}</td>
-          <td>{summary.pending_count} · {currency.format(Number(summary.pending_total))}</td>
-          <td>{currency.format(Number(summary.mpesa_revenue))}</td>
-          <td>{currency.format(Number(summary.cash_revenue))}</td>
-          <td>{currency.format(Number(summary.revenue))}</td>
-          <td>{(summary.transactions || []).map((transaction) => <div key={transaction.id}>{transaction.id} · {transaction.customer_name} · {transaction.status} · {currency.format(Number(transaction.amount))}</div>)}</td>
+          <td>{summary.paid_count ? summary.paid_count : <span className="muted">—</span>}</td>
+          <td>{summary.pending_count ? <>{summary.pending_count}<small>{currency.format(Number(summary.pending_total))} pending</small></> : <span className="muted">—</span>}</td>
+          <td><strong>{currency.format(Number(summary.revenue))}</strong><small>M-Pesa {currency.format(Number(summary.mpesa_revenue))} · Cash {currency.format(Number(summary.cash_revenue))}</small></td>
+          <td>{summary.count ? <button type="button" className="text-button" onClick={() => { setBillCategory(category); setBillQuery(''); setBillPage(1); }}>View bills</button> : <span className="muted">—</span>}</td>
         </tr>)}
       </DataTable>
     </section>
-    {role === 'admin' && <LegacyBillImportForm services={data.services || []} onSubmit={onSubmit} />}
+
+    {selectedCategory && <Modal wide title={`${billCategory} bills`} onClose={() => setBillCategory('')}>
+      <div className="bill-detail">
+        <div className="bill-detail-bar">
+          <label className="catalog-search"><Search size={16} /><input value={billQuery} onChange={(event) => { setBillQuery(event.target.value); setBillPage(1); }} placeholder="Search bill, guest, or reference" /></label>
+          <span className="muted">{filteredBills.length} bill(s)</span>
+        </div>
+        <div className="bill-detail-metrics">
+          <span><small>Bills</small><strong>{selectedCategory.count}</strong></span>
+          <span><small>Paid</small><strong>{selectedCategory.paid_count}</strong></span>
+          <span><small>Pending</small><strong>{currency.format(Number(selectedCategory.pending_total))}</strong></span>
+          <span><small>Collected</small><strong>{currency.format(Number(selectedCategory.revenue))}</strong></span>
+        </div>
+        <div className="table-wrap">
+          <table><thead><tr><th>Bill</th><th>Guest</th><th>Status</th><th>Amount</th><th>Payment</th><th>Reference</th></tr></thead><tbody>
+            {visibleBills.length ? visibleBills.map((transaction) => <tr key={transaction.id}><td className="mono"><a className="text-button" href={`/invoice/${transaction.id}`}>{transaction.id}</a><small>{transaction.date}</small></td><td>{transaction.customer_name}</td><td><Status value={transaction.status} /></td><td>{currency.format(Number(transaction.amount))}</td><td>{transaction.payment_method}</td><td className="mono">{transaction.reference}</td></tr>) : <EmptyRow columns={6} text="No bills match this search." />}
+          </tbody></table>
+        </div>
+        <div className="bill-detail-pagination"><button type="button" className="secondary-button" disabled={billPage <= 1} onClick={() => setBillPage((page) => page - 1)}>Previous</button><span className="muted">Page {billPage} of {billPages}</span><button type="button" className="secondary-button" disabled={billPage >= billPages} onClick={() => setBillPage((page) => page + 1)}>Next</button></div>
+      </div>
+    </Modal>}
   </section>;
 }
 
@@ -833,7 +1481,7 @@ function RecoveryReceivablesPage({ data, role, onSubmit }) {
           <td>{receivable.description}<small>{receivable.asset_tracking_id ? `Asset record #${receivable.asset_tracking_id}` : ''}{receivable.transfer_id ? ` · Transfer ${receivable.transfer_id}` : ''}{receivable.legacy_expense_id ? ` · Legacy ${receivable.legacy_expense_id}` : ''}</small></td>
           <td>Amount: {currency.format(Number(receivable.amount))}<br/>Settled: {currency.format(Number(receivable.amount_settled))}<br/><strong>Balance: {currency.format(Number(receivable.balance))}</strong></td>
           <td>Due: {formatDate(receivable.due_date)}<br/><Status value={receivable.status} />{receivable.is_overdue && <small className="rejection-note">{receivable.days_overdue} day(s) overdue</small>}{receivable.write_off_reason && <small className="rejection-note">{receivable.write_off_reason}</small>}</td>
-          <td>{activeStatuses.includes(receivable.status) && role === 'admin' ? <RowActionMenu><button type="button" className="menu-item success-text" onClick={() => setSettleId(receivable.id)}>Settle receivable</button><button type="button" className="menu-item danger-text" onClick={() => setWriteOffId(receivable.id)}>Write off</button></RowActionMenu> : <span className="muted">—</span>}{receivable.settlements?.length > 0 && <small>{receivable.settlements.map((settlement) => `${settlement.settled_on} · ${currency.format(Number(settlement.amount))} · ${settlement.method}`).join(' | ')}</small>}</td>
+          <td>{activeStatuses.includes(receivable.status) && role === 'admin' ? <RowActionMenu title="Recovery actions"><button type="button" className="menu-item success-text" onClick={() => setSettleId(receivable.id)}>Settle receivable</button><button type="button" className="menu-item danger-text" onClick={() => setWriteOffId(receivable.id)}>Write off</button></RowActionMenu> : <span className="muted">—</span>}{receivable.settlements?.length > 0 && <small>{receivable.settlements.map((settlement) => `${settlement.settled_on} · ${currency.format(Number(settlement.amount))} · ${settlement.method}`).join(' | ')}</small>}</td>
         </tr>) : <EmptyRow columns={6} text="No recovery receivables recorded yet." />}
       </DataTable>
     </section>
@@ -865,6 +1513,7 @@ function RecoveryReceivablesPage({ data, role, onSubmit }) {
 function FixedAssetsPage({ data, role, onSubmit }) {
   const [disposeAssetId, setDisposeAssetId] = useState('');
   const [editAssetId, setEditAssetId] = useState('');
+  const [addAssetOpen, setAddAssetOpen] = useState(false);
   if (!data) return <div className="loading">Loading fixed-asset register…</div>;
 
   const now = new Date();
@@ -895,7 +1544,7 @@ function FixedAssetsPage({ data, role, onSubmit }) {
   };
 
   return <section className="page-content fixed-assets-content">
-    <PortalHeader title="Fixed asset register" description="Capitalised assets, straight-line depreciation, net book value, disposals, and custody-driven capitalisation" actions={<ActionMenu label="Export"><a className="menu-item" href="/export_fixed_assets_csv">Asset register CSV</a><a className="menu-item" href="/export_depreciation_csv">Depreciation CSV</a></ActionMenu>} />
+    <PortalHeader title="Fixed asset register" description="Capitalised assets, straight-line depreciation, net book value, disposals, and custody-driven capitalisation" actions={<><ActionMenu label="Export"><a className="menu-item" href="/export_fixed_assets_csv">Asset register CSV</a><a className="menu-item" href="/export_depreciation_csv">Depreciation CSV</a></ActionMenu>{role === 'admin' && <button className="primary-button" onClick={() => setAddAssetOpen(true)}><Plus size={16} /> Add asset</button>}</>} />
     <div className="metric-grid">
       <Metric icon={BriefcaseBusiness} color="blue" label="Active assets" value={data.summary?.active_count ?? 0} detail={`${data.summary?.disposed_count ?? 0} disposed / written off`} />
       <Metric icon={CircleDollarSign} color="green" label="Acquisition cost" value={currency.format(Number(data.summary?.total_cost ?? 0))} detail="Active register only" />
@@ -911,38 +1560,8 @@ function FixedAssetsPage({ data, role, onSubmit }) {
       </form>
     </section>}
 
-    {role === 'admin' && <section className="section-card">
-      <div className="section-title"><div><span className="section-index">02</span><div><h2>Add fixed asset</h2><p>Record a capitalised asset and its depreciation basis</p></div></div></div>
-      <form action="/fixed_assets/add" method="post" onSubmit={onSubmit} className="portal-form">
-        <FormSection title="Asset details" description="Identify the asset and its register category">
-          <FormField label="Asset name" name="name" maxLength="150" required />
-          <label>Category<select name="category" defaultValue={categories[0] || 'Other'}>{categories.map((category) => <option key={category}>{category}</option>)}</select></label>
-          <FormField label="Subcategory" name="subcategory" maxLength="60" />
-          <label>Inventory item (optional)<select name="inventory_item_id" defaultValue="" onChange={fillAsset}><option value="">No linked store item</option>{inventoryItems.filter((item) => item.is_active).map((item) => <option key={item.id} value={item.id}>{item.name} · {item.category}</option>)}</select></label>
-          <FormField label="Serial number" name="serial_number" maxLength="120" />
-        </FormSection>
-        <FormSection title="Acquisition and depreciation" description="Purchase date, cost, and useful life">
-          <label>Supplier (optional)<select name="supplier_id" defaultValue=""><option value="">Unassigned supplier</option>{activeSuppliers.map((supplier) => <option key={supplier.id} value={supplier.id}>{supplier.name}</option>)}</select></label>
-          <label>Department (optional)<select name="department_id" defaultValue=""><option value="">Unassigned department</option>{departments.map((department) => <option key={department.id} value={department.id}>{department.name}</option>)}</select></label>
-          <FormField label="Acquisition date" name="acquisition_date" type="date" defaultValue={todayIso} required />
-          <FormField label="Total acquisition cost (KSh)" name="acquisition_cost" type="number" min="0.01" step="0.01" required />
-          <FormField label="Quantity" name="quantity" type="number" min="0.001" step="0.001" defaultValue="1" required />
-          <FormField label="Salvage value (KSh)" name="salvage_value" type="number" min="0" step="0.01" defaultValue="0" />
-          <FormField label="Useful life (months)" name="useful_life_months" type="number" min="1" max="600" defaultValue="60" required />
-          <label>Status<select name="status" defaultValue="IN_USE"><option value="IN_USE">In use</option><option value="IN_STORE">In store</option><option value="UNDER_REPAIR">Under repair</option></select></label>
-          <FormField label="Asset tag (optional)" name="asset_tag" maxLength="32" />
-        </FormSection>
-        <FormSection title="Location and custody" description="Where the asset sits and who is responsible">
-          <FormField label="Location" name="location" maxLength="120" />
-          <FormField label="Custodian" name="custodian" maxLength="120" />
-          <FormField label="Description" name="description" maxLength="500" />
-        </FormSection>
-        <div className="form-section-actions"><button className="primary-button" type="submit">Add fixed asset</button></div>
-      </form>
-    </section>}
-
     <section className="section-card">
-      <div className="section-title"><div><span className="section-index">03</span><div><h2>Asset register</h2><p>{assets.length} asset(s) in the accounting register</p></div></div></div>
+      <div className="section-title"><div><span className="section-index">02</span><div><h2>Asset register</h2><p>{assets.length} asset(s) in the accounting register</p></div></div></div>
       <DataTable headers={['Asset', 'Category / status', 'Acquisition', 'Cost / NBV', 'Depreciation', 'Location / custodian', 'Actions']}>
         {assets.length ? assets.map((asset) => <tr key={asset.id}>
           <td><strong>{asset.name}</strong><small>{asset.asset_tag} · {asset.serial_number || '—'}</small></td>
@@ -951,39 +1570,70 @@ function FixedAssetsPage({ data, role, onSubmit }) {
           <td>Cost: {currency.format(Number(asset.acquisition_cost))}<br/><strong>NBV: {currency.format(Number(asset.net_book_value))}</strong></td>
           <td>Accum: {currency.format(Number(asset.accumulated_depreciation))}<br/><small>{currency.format(Number(asset.monthly_depreciation))}/month · {asset.useful_life_months} months</small></td>
           <td>{asset.location || '—'}<small>{asset.custodian || '—'}{asset.supplier && ` · ${asset.supplier}`}</small></td>
-          <td>{['DISPOSED', 'LOST'].includes(asset.status) ? <small>{asset.status === 'DISPOSED' ? 'Disposed' : 'Written off'} {formatDate(asset.disposal_date)} · {currency.format(Number(asset.gain_loss_on_disposal || 0))} gain/loss</small> : role === 'admin' ? <RowActionMenu><button type="button" className="menu-item" onClick={() => setEditAssetId(asset.id)}>Edit asset</button><button type="button" className="menu-item danger-text" onClick={() => setDisposeAssetId(asset.id)}>Dispose asset</button></RowActionMenu> : <span className="muted">—</span>}</td>
+          <td>{['DISPOSED', 'LOST'].includes(asset.status) ? <small>{asset.status === 'DISPOSED' ? 'Disposed' : 'Written off'} {formatDate(asset.disposal_date)} · {currency.format(Number(asset.gain_loss_on_disposal || 0))} gain/loss</small> : role === 'admin' ? <RowActionMenu title="Asset actions"><button type="button" className="menu-item" onClick={() => setEditAssetId(asset.id)}>Edit asset</button><button type="button" className="menu-item danger-text" onClick={() => setDisposeAssetId(asset.id)}>Dispose asset</button></RowActionMenu> : <span className="muted">—</span>}</td>
         </tr>) : <EmptyRow columns={7} text="No fixed assets recorded yet." />}
       </DataTable>
     </section>
 
     <section className="section-card">
-      <div className="section-title"><div><span className="section-index">04</span><div><h2>Depreciation history</h2><p>Most recent posted entries</p></div></div></div>
+      <div className="section-title"><div><span className="section-index">03</span><div><h2>Depreciation history</h2><p>Most recent posted entries</p></div></div></div>
       <DataTable headers={['Period', 'Asset', 'Amount', 'Accumulated after', 'Posted']}>
         {(data.depreciation_entries || []).length ? data.depreciation_entries.map((entry) => <tr key={entry.id}><td>{entry.period}</td><td>{entry.asset_tag} · {entry.asset_name}</td><td>{currency.format(Number(entry.amount))}</td><td>{currency.format(Number(entry.accumulated_after))}</td><td>{formatDate(entry.created_at)}<small>{entry.created_by || '—'}</small></td></tr>) : <EmptyRow columns={5} text="No depreciation posted yet." />}
       </DataTable>
     </section>
 
+    {addAssetOpen && <Modal wide title="Add fixed asset" onClose={() => setAddAssetOpen(false)}>
+      <form action="/fixed_assets/add" method="post" onSubmit={(event) => { onSubmit(event); setAddAssetOpen(false); }} className="form-grid">
+        <FormSection title="Asset details" description="The asset itself and where it is used">
+          <FormField label="Asset name" name="name" maxLength="150" required />
+          <label>Category<select name="category" defaultValue={categories[0] || 'Other'}>{categories.map((category) => <option key={category}>{category}</option>)}</select></label>
+          <FormField label="Serial number" name="serial_number" maxLength="120" />
+          <FormField label="Location" name="location" maxLength="120" />
+          <FormField label="Custodian" name="custodian" maxLength="120" />
+          <label>Department<select name="department_id" defaultValue=""><option value="">Unassigned department</option>{departments.map((department) => <option key={department.id} value={department.id}>{department.name}</option>)}</select></label>
+        </FormSection>
+        <FormSection title="Acquisition" description="When the club bought it and what it cost">
+          <FormField label="Acquisition date" name="acquisition_date" type="date" defaultValue={todayIso} required />
+          <FormField label="Total acquisition cost (KSh)" name="acquisition_cost" type="number" min="0.01" step="0.01" required />
+        </FormSection>
+        <details className="form-advanced">
+          <summary>More details</summary>
+          <div className="form-section-grid">
+            <label>Inventory item (optional)<select name="inventory_item_id" defaultValue="" onChange={fillAsset}><option value="">No linked store item</option>{inventoryItems.filter((item) => item.is_active).map((item) => <option key={item.id} value={item.id}>{item.name} · {item.category}</option>)}</select></label>
+            <label>Supplier (optional)<select name="supplier_id" defaultValue=""><option value="">Unassigned supplier</option>{activeSuppliers.map((supplier) => <option key={supplier.id} value={supplier.id}>{supplier.name}</option>)}</select></label>
+            <FormField label="Subcategory" name="subcategory" maxLength="60" />
+            <FormField label="Quantity" name="quantity" type="number" min="0.001" step="0.001" defaultValue="1" />
+            <FormField label="Salvage value (KSh)" name="salvage_value" type="number" min="0" step="0.01" defaultValue="0" />
+            <FormField label="Useful life (months)" name="useful_life_months" type="number" min="1" max="600" placeholder="Category default" />
+            <FormField label="Description" name="description" maxLength="500" />
+          </div>
+        </details>
+        <ModalActions onCancel={() => setAddAssetOpen(false)} submitLabel="Add asset" />
+      </form>
+    </Modal>}
+
     {editAsset && <Modal wide title={`Edit ${editAsset.asset_tag}`} onClose={() => setEditAssetId('')}>
       <form action={`/fixed_assets/${editAsset.id}/update`} method="post" onSubmit={(event) => { onSubmit(event); setEditAssetId(''); }} className="form-grid">
-        <FormSection title="Asset details" description="Name, category, and identification">
+        <FormSection title="Asset details" description="The asset itself and where it is used">
           <FormField label="Asset name" name="name" maxLength="150" defaultValue={editAsset.name} required />
           <label>Category<select name="category" defaultValue={editAsset.category}>{categories.map((category) => <option key={category}>{category}</option>)}</select></label>
-          <FormField label="Subcategory" name="subcategory" maxLength="60" defaultValue={editAsset.subcategory || ''} />
           <FormField label="Serial number" name="serial_number" maxLength="120" defaultValue={editAsset.serial_number || ''} />
           <label>Status<select name="status" defaultValue={editAsset.status}><option value="IN_USE">In use</option><option value="IN_STORE">In store</option><option value="UNDER_REPAIR">Under repair</option></select></label>
-        </FormSection>
-        <FormSection title="Depreciation" description="These values are locked after depreciation has been posted">
-          <FormField label="Useful life (months)" name="useful_life_months" type="number" min="1" max="600" defaultValue={editAsset.useful_life_months} disabled={Number(editAsset.accumulated_depreciation) > 0} required />
-          <FormField label="Salvage value (KSh)" name="salvage_value" type="number" min="0" step="0.01" defaultValue={editAsset.salvage_value} disabled={Number(editAsset.accumulated_depreciation) > 0} />
-          {Number(editAsset.accumulated_depreciation) > 0 && <p className="full muted">Useful life and salvage are locked after depreciation has been posted.</p>}
-        </FormSection>
-        <FormSection title="Assignment" description="Department, supplier, location, and custodian">
-          <label>Department<select name="department_id" defaultValue={editAsset.department_id || ''}><option value="">Unassigned department</option>{departments.map((department) => <option key={department.id} value={department.id}>{department.name}</option>)}</select></label>
-          <label>Supplier<select name="supplier_id" defaultValue={editAsset.supplier_id || ''}><option value="">Unassigned supplier</option>{suppliers.map((supplier) => <option key={supplier.id} value={supplier.id}>{supplier.name}</option>)}</select></label>
           <FormField label="Location" name="location" maxLength="120" defaultValue={editAsset.location || ''} />
           <FormField label="Custodian" name="custodian" maxLength="120" defaultValue={editAsset.custodian || ''} />
-          <FormField label="Description" name="description" maxLength="500" defaultValue={editAsset.description || ''} />
+          <label>Department<select name="department_id" defaultValue={editAsset.department_id || ''}><option value="">Unassigned department</option>{departments.map((department) => <option key={department.id} value={department.id}>{department.name}</option>)}</select></label>
         </FormSection>
+        <details className="form-advanced">
+          <summary>More details</summary>
+          <div className="form-section-grid">
+            <label>Supplier<select name="supplier_id" defaultValue={editAsset.supplier_id || ''}><option value="">Unassigned supplier</option>{suppliers.map((supplier) => <option key={supplier.id} value={supplier.id}>{supplier.name}</option>)}</select></label>
+            <FormField label="Subcategory" name="subcategory" maxLength="60" defaultValue={editAsset.subcategory || ''} />
+            <FormField label="Useful life (months)" name="useful_life_months" type="number" min="1" max="600" defaultValue={editAsset.useful_life_months} disabled={Number(editAsset.accumulated_depreciation) > 0} />
+            <FormField label="Salvage value (KSh)" name="salvage_value" type="number" min="0" step="0.01" defaultValue={editAsset.salvage_value} disabled={Number(editAsset.accumulated_depreciation) > 0} />
+            <FormField label="Description" name="description" maxLength="500" defaultValue={editAsset.description || ''} />
+            {Number(editAsset.accumulated_depreciation) > 0 && <p className="full muted">Useful life and salvage are locked after depreciation has been posted.</p>}
+          </div>
+        </details>
         <ModalActions onCancel={() => setEditAssetId('')} submitLabel="Save changes" />
       </form>
     </Modal>}
@@ -1024,11 +1674,24 @@ function InventoryLoading() {
 }
 
 function InventoryPage({ data, role, onSubmit, view }) {
-  const [tab, setTab] = useState(() => view === 'inventory' ? 'all' : 'requisitions');
+  const [tab, setTab] = useState('all');
+  const [catalogLayout, setCatalogLayout] = useState('table');
+  const [stockView, setStockView] = useState('catalogue');
+  const [section, setSection] = useState(view === 'requisitions' ? 'requests' : 'stock');
   const [modal, setModal] = useState('');
   const [locationStock, setLocationStock] = useState([]);
   const [returnAssetId, setReturnAssetId] = useState('');
   const [rejectRequestId, setRejectRequestId] = useState('');
+  const [editItemId, setEditItemId] = useState('');
+  const [moveItemId, setMoveItemId] = useState(null);
+  const [moveSourceId, setMoveSourceId] = useState('');
+  const [moveDestinationId, setMoveDestinationId] = useState('');
+  const [editLocationId, setEditLocationId] = useState(null);
+  const [actionItemId, setActionItemId] = useState(null);
+  const [itemPage, setItemPage] = useState(1);
+  const [locationDetailId, setLocationDetailId] = useState(null);
+  const [locationQuery, setLocationQuery] = useState('');
+  const [locationPage, setLocationPage] = useState(1);
   const [category, setCategory] = useState(Object.keys(data?.categories || {})[0] || '');
   const [itemQuery, setItemQuery] = useState('');
   const categories = data?.categories || {};
@@ -1036,7 +1699,7 @@ function InventoryPage({ data, role, onSubmit, view }) {
     if (!category && Object.keys(categories).length) setCategory(Object.keys(categories)[0]);
   }, [category, categories]);
   useEffect(() => {
-    setTab(view === 'inventory' ? 'all' : 'requisitions');
+    setTab('all');
   }, [view]);
   useEffect(() => {
     if (role !== 'admin') return;
@@ -1046,8 +1709,14 @@ function InventoryPage({ data, role, onSubmit, view }) {
       .catch(() => setLocationStock([]));
   }, [role, data]);
   const visibleItems = useMemo(() => (data?.items || []).filter((item) =>
-    `${item.name} ${item.category} ${item.subcategory}`.toLowerCase().includes(itemQuery.toLowerCase())
-  ), [data, itemQuery]);
+    (tab === 'all' || (tab === 'consumable' && item.is_consumable) || (tab === 'durable' && !item.is_consumable))
+    && `${item.name} ${item.category} ${item.subcategory}`.toLowerCase().includes(itemQuery.toLowerCase())
+  ), [data, itemQuery, tab]);
+  const itemPageCount = Math.max(1, Math.ceil(visibleItems.length / 12));
+  const itemPageItems = visibleItems.slice((itemPage - 1) * 12, itemPage * 12);
+  useEffect(() => {
+    setItemPage(1);
+  }, [itemQuery, tab]);
 
   if (!data) return <InventoryLoading />;
   const consumables = data.items.filter((item) => item.is_consumable);
@@ -1059,12 +1728,56 @@ function InventoryPage({ data, role, onSubmit, view }) {
   const activeSuppliers = (data.suppliers || []).filter(
     (supplier) => supplier.is_active
   );
+  const locationDetail = locationStock.find(
+    (location) => location.id === locationDetailId
+  );
+  const locationItems = (locationDetail?.items || []).filter(
+    (entry) => entry.name.toLowerCase().includes(locationQuery.toLowerCase())
+  ).sort((a, b) => a.name.localeCompare(b.name));
+  const locationPageCount = Math.max(1, Math.ceil(locationItems.length / 20));
+  const locationPageItems = locationItems.slice(
+    (locationPage - 1) * 20, locationPage * 20
+  );
   const returnAsset = (data.active_assets || []).find(
     (asset) => asset.id === returnAssetId
   );
   const rejectRequest = (data.requisitions || []).find(
     (request) => request.id === rejectRequestId
   );
+  const editItem = (data.items || []).find(
+    (item) => item.id === editItemId
+  );
+  const moveItem = (data.items || []).find(
+    (item) => item.id === moveItemId
+  );
+  const editLocation = (data.locations || []).find(
+    (location) => location.id === editLocationId
+  );
+  const actionItem = (data.items || []).find(
+    (item) => item.id === actionItemId
+  );
+  const moveBalances = locationStock.map((location) => {
+    const entry = (location.items || []).find((row) => row.id === moveItemId);
+    return { ...location, quantity: Number(entry?.quantity || 0) };
+  }).filter((location) => location.quantity > 0);
+  const moveSource = moveBalances.find((location) => String(location.id) === String(moveSourceId));
+  const moveDestinations = (data.locations || []).filter(
+    (location) => location.is_active && String(location.id) !== String(moveSourceId)
+  );
+  const openMoveStock = (item) => {
+    const balances = locationStock.map((location) => {
+      const entry = (location.items || []).find((row) => row.id === item.id);
+      return { ...location, quantity: Number(entry?.quantity || 0) };
+    }).filter((location) => location.quantity > 0);
+    const source = balances.find((location) => location.id === item.location_id) || balances[0];
+    const destination = (data.locations || []).find(
+      (location) => location.is_active && location.id !== source?.id
+    );
+    setMoveItemId(item.id);
+    setMoveSourceId(source ? String(source.id) : '');
+    setMoveDestinationId(destination ? String(destination.id) : '');
+  };
+  const renderStockActions = (item) => <button type="button" className="text-button stock-actions-button" onClick={() => setActionItemId(item.id)}>Actions <ChevronDown size={13} /></button>;
 
   return (
     <section className="page-content inventory-content">
@@ -1073,7 +1786,7 @@ function InventoryPage({ data, role, onSubmit, view }) {
           <h1>Store requisitions and asset inventory</h1>
           <p>Stock, requests, and durable equipment for the club.</p>
         </div>
-        <div className="header-actions"><ActionMenu label="Export / print"><a className="menu-item" href="/export_inventory_csv">Export valuation</a><button type="button" className="menu-item" onClick={() => window.print()}><Printer size={15} /> Print</button></ActionMenu>{role === 'admin' && <button className="primary-button" onClick={() => setModal('add')}><Plus size={16} /> Add store item</button>}</div>
+        <div className="header-actions"><a className="secondary-button" href="/export_inventory_csv" download>Export items</a>{role === 'admin' && <button className="primary-button" onClick={() => setModal('add')}><Plus size={16} /> Add store item</button>}</div>
       </header>
       <section className="inventory-ledger" aria-label="Inventory summary">
         <div className="ledger-cell"><span className="ledger-label">Stock value</span><strong className="ledger-value">{currency.format(Number(data.summary?.total_value ?? 0))}</strong><small className="ledger-detail">{data.items.length} items, {lowStockItems.length} low stock</small></div>
@@ -1083,6 +1796,20 @@ function InventoryPage({ data, role, onSubmit, view }) {
         <div className="ledger-cell"><span className="ledger-label">Pending requisitions</span><strong className="ledger-value">{data.summary?.pending_requisition_count ?? data.requisitions.filter((entry) => entry.status === 'PENDING').length}</strong><small className="ledger-detail">{currency.format(Number(data.summary?.pending_requisition_value ?? 0))}</small></div>
       </section>
 
+      <div className="inventory-tabs" role="tablist" aria-label="Inventory views">
+        {[
+          ['stock', 'Stock', data.items.length],
+          ['requests', 'Requests', data.requisitions.filter((entry) => entry.status === 'PENDING').length],
+          ['assets', 'Assets', data.active_assets.length],
+          ['activity', 'Activity', data.movements.length]
+        ].map(([id, label, count]) => <button key={id} type="button" role="tab" aria-selected={section === id} className={section === id ? 'inventory-tab-current' : ''} onClick={() => setSection(id)}>{label}<span>{count}</span></button>)}
+      </div>
+
+      {section === 'stock' && <div className="stock-view-tabs" role="tablist" aria-label="Stock views">
+        {[['catalogue', 'Catalogue', data.items.length], ['locations', 'Store locations', locationStock.length], ['reorder', 'Reorder worklist', lowStockItems.length]].map(([id, label, count]) => <button key={id} type="button" role="tab" aria-selected={stockView === id} className={stockView === id ? 'stock-view-current' : ''} onClick={() => setStockView(id)}>{label}<span>{count}</span></button>)}
+      </div>}
+
+      {section === 'stock' && stockView === 'reorder' && <>
       <section className="section-card">
         <div className="section-title"><div><span className="section-index">01</span><div><h2>Reorder worklist</h2><p>Active items at or below reorder level; create a draft LPO for selected items</p></div></div></div>
         {role === 'admin' ? (lowStockItems.length ? <form action="/reorder/create_lpo" method="post" onSubmit={onSubmit}>
@@ -1096,50 +1823,84 @@ function InventoryPage({ data, role, onSubmit, view }) {
           </tbody></table></div>
         </form> : <p className="muted">No active items are below reorder level.</p>) : <p className="muted">Administrator access is required to create reorder LPOs.</p>}
       </section>
+      </>}
 
-      <section className="section-card">
-        <div className="section-title"><div><span className="section-index">02</span><div><h2>Consumable store requisitions</h2><p>An administrator reviews each request before stock is issued</p></div></div><button className="secondary-button" onClick={() => setModal('request')}><Plus size={16} /> New request</button></div>
+      {section === 'requests' && <section className="section-card">
+        <div className="section-title"><div><span className="section-index">01</span><div><h2>Consumable store requisitions</h2><p>An administrator reviews each request before stock is issued</p></div></div><button className="secondary-button" onClick={() => setModal('request')}><Plus size={16} /> New request</button></div>
         <div className="table-wrap">
           <table><thead><tr><th>Request ID</th><th>Requester</th><th>Department</th><th>Item</th><th>Quantity</th><th>Value</th><th>Status</th><th>Actions</th></tr></thead>
             <tbody>{data.requisitions.length ? data.requisitions.map((request) => <tr key={request.id}><td className="mono">#{request.id}</td><td>{request.requester}</td><td>{request.department}</td><td>{request.item}</td><td>{request.quantity} {request.unit_of_measure}</td><td>{request.value ? currency.format(Number(request.value)) : '—'}</td><td><Status value={request.status} />{request.rejection_reason && <small className="rejection-note">{request.rejection_reason}</small>}</td><td>{request.status === 'PENDING' && role === 'admin' ? <div className="row-actions"><form action={`/store/approve-issue/${request.id}`} method="post" onSubmit={onSubmit}><button className="text-button success-text"><Check size={14} /> Approve & issue</button></form><button type="button" className="text-button danger-text" onClick={() => setRejectRequestId(request.id)}>Reject</button></div> : <span className="muted">—</span>}</td></tr>) : <EmptyRow columns={8} text="No requisitions recorded yet." />}</tbody>
           </table>
         </div>
-      </section>
+      </section>}
+
+      {section === 'assets' && <>
       <section className="section-card">
-        <div className="section-title"><div><span className="section-index">03</span><div><h2>Durable assets and equipment lifecycle</h2><p>Borrowed items stay assigned until an administrator inspects the return</p></div></div>{role === 'admin' && <button className="secondary-button" onClick={() => setModal('transfer')}><ArrowLeftRight size={16} /> Record asset issue</button>}</div>
+        <div className="section-title"><div><span className="section-index">01</span><div><h2>Durable assets and equipment lifecycle</h2><p>Borrowed items stay assigned until an administrator inspects the return</p></div></div>{role === 'admin' && <button className="secondary-button" onClick={() => setModal('transfer')}><ArrowLeftRight size={16} /> Record asset issue</button>}</div>
         <div className="table-wrap">
           <table><thead><tr><th>Asset</th><th>Borrowed by</th><th>Department</th><th>Quantity</th><th>Value</th><th>Date out</th><th>Status</th><th>Returns</th></tr></thead>
             <tbody>{data.active_assets.length ? data.active_assets.map((asset) => <tr key={asset.id}><td>{asset.item}</td><td>{asset.borrower}</td><td>{asset.department}</td><td>{asset.quantity} {asset.unit_of_measure}</td><td>{asset.value ? currency.format(Number(asset.value)) : '—'}</td><td>{formatDate(asset.borrowed_at)}</td><td><Status value={asset.status || 'OUT'} /></td><td>{asset.transfer_id ? <a className="text-button" href="/transfers">Reconcile via {asset.transfer_id}</a> : role === 'admin' ? <button type="button" className="text-button success-text" onClick={() => setReturnAssetId(asset.id)}>Record return</button> : <span className="muted">Admin inspection required</span>}</td></tr>) : <EmptyRow columns={8} text="No assets are currently checked out." />}</tbody>
           </table>
         </div>
       </section>
+      </>}
 
-      <section className="section-card">
-        <div className="section-title"><div><span className="section-index">04</span><div><h2>Store locations</h2><p>Stock by location, from recorded movements</p></div></div></div>
-        <DataTable headers={['Location', 'Items', 'Units', 'Stock detail']}>
-          {locationStock.length ? locationStock.map((location) => <tr key={location.id}><td>{location.name}<small>{location.is_active ? 'Active' : 'Inactive'}</small></td><td>{location.item_count}</td><td>{location.total_units}</td><td>{location.items.length ? location.items.map((entry) => <div key={entry.id}>{entry.name}: {entry.quantity} {entry.unit_of_measure}</div>) : <span className="muted">No stock</span>}</td></tr>) : <EmptyRow columns={4} text="No store locations yet." />}
+      {section === 'stock' && stockView === 'locations' && <section className="section-card">
+        <div className="section-title"><div><span className="section-index">01</span><div><h2>Store locations</h2><p>Stock by location, from recorded movements</p></div></div>{role === 'admin' && <button className="secondary-button" onClick={() => setModal('location')}><Plus size={15} /> Add location</button>}</div>
+        <DataTable headers={['Location', 'Items', 'Stock value', 'Actions']}>
+          {locationStock.length ? locationStock.map((location) => <tr key={location.id}><td>{location.name}<small>{location.is_active ? 'Active' : 'Inactive'}</small></td><td>{location.item_count}</td><td>{currency.format(Number(location.total_value || 0))}</td><td><div className="row-actions"><button type="button" className="text-button" onClick={() => { setLocationDetailId(location.id); setLocationQuery(''); setLocationPage(1); }}>View items</button>{role === 'admin' && <RowActionMenu label="Manage" title="Manage store location"><button type="button" className="menu-item" onClick={() => setEditLocationId(location.id)}>Edit location</button><form action={`/inventory/locations/${location.id}/delete`} method="post" onSubmit={(event) => { if (!window.confirm(`Delete ${location.name}? Locations with stock or history cannot be deleted.`)) event.preventDefault(); else onSubmit(event); }}><button className="menu-item danger-text">Delete location</button></form></RowActionMenu>}</div></td></tr>) : <EmptyRow columns={4} text="No store locations yet." />}
         </DataTable>
-      </section>
+      </section>}
 
-      <section className="section-card">
-        <div className="section-title"><div><span className="section-index">05</span><div><h2>Stock catalogue</h2><p>Use category for reporting and type for stock control</p></div></div>{role === 'admin' && <ActionMenu label="Stock actions"><button type="button" className="menu-item" onClick={() => setModal('location')}>Add location</button><button type="button" className="menu-item" onClick={() => setModal('receive')}><ArrowDownToLine size={15} /> Receive stock</button><button type="button" className="menu-item" onClick={() => setModal('count')}>Physical count</button></ActionMenu>}</div>
-        <div className="toolbar"><div className="tabs"><button className={tab === 'all' ? 'tab-current' : ''} onClick={() => setTab('all')}>All items <span>{data.items.length}</span></button><button className={tab === 'requisitions' ? 'tab-current' : ''} onClick={() => setTab('requisitions')}>Consumables only <span>{consumables.length}</span></button></div><label className="table-search"><Search size={16} /><input value={itemQuery} onChange={(event) => setItemQuery(event.target.value)} placeholder="Search catalogue" /></label></div>
-        <div className="table-wrap"><table><thead><tr><th>Item</th><th>Category</th><th>Subcategory</th><th>Type</th><th>On hand</th><th>Reorder level</th><th>Unit cost</th><th>Stock value</th><th>Location / status</th></tr></thead><tbody>
-          {visibleItems.length ? visibleItems.filter((item) => tab !== 'requisitions' || item.is_consumable).map((item) => <tr key={item.id}><td className="item-cell"><strong>{item.name}</strong><small>#{item.id}</small></td><td>{item.category}</td><td>{item.subcategory || 'Other'}</td><td><span className="type-pill">{item.is_consumable ? 'Consumable' : 'Durable asset'}</span></td><td className={item.current_stock <= item.reorder_level ? 'stock-low' : ''}>{item.current_stock} {item.unit_of_measure}</td><td>{item.reorder_level}</td><td>{item.unit_cost ? currency.format(Number(item.unit_cost)) : '—'}</td><td>{item.stock_value ? currency.format(Number(item.stock_value)) : '—'}</td><td>{item.location || '—'}<small>{item.is_active ? 'Active' : 'Inactive'} · {item.department || 'No department'}</small>{role === 'admin' && <RowActionMenu><form action={`/inventory/${item.id}/location`} method="post" onSubmit={onSubmit} className="row-menu-form"><label>Move to<select name="location_id" defaultValue={item.location_id || ''}>{(data.locations || []).filter((location) => location.is_active).map((location) => <option key={location.id} value={location.id}>{location.name}</option>)}</select></label><button className="secondary-button">Save location</button></form><form action={`/inventory/${item.id}/toggle`} method="post" onSubmit={onSubmit}><button className="text-button">{item.is_active ? 'Deactivate item' : 'Activate item'}</button></form></RowActionMenu>}</td></tr>) : <EmptyRow columns={9} text="No matching inventory items." />}
-        </tbody></table></div>
-      </section>
+      {section === 'stock' && stockView === 'catalogue' && <section className="section-card">
+        <div className="section-title"><div><span className="section-index">01</span><div><h2>Stock catalogue</h2><p>Use category for reporting and type for stock control</p></div></div>{role === 'admin' && <ActionMenu label="Stock actions"><a className="menu-item" href="/inventory/import">Import items</a><button type="button" className="menu-item" onClick={() => setModal('location')}>Add location</button><button type="button" className="menu-item" onClick={() => setModal('receive')}><ArrowDownToLine size={15} /> Receive stock</button><button type="button" className="menu-item" onClick={() => setModal('count')}>Physical count</button></ActionMenu>}</div>
+        <div className="stock-toolbar">
+          <div className="tabs"><button className={tab === 'all' ? 'tab-current' : ''} onClick={() => setTab('all')}>All items <span>{data.items.length}</span></button><button className={tab === 'consumable' ? 'tab-current' : ''} onClick={() => setTab('consumable')}>Consumables only <span>{consumables.length}</span></button><button className={tab === 'durable' ? 'tab-current' : ''} onClick={() => setTab('durable')}>Durable assets <span>{durable.length}</span></button></div>
+          <div className="stock-toolbar-right"><label className="table-search"><Search size={16} /><input value={itemQuery} onChange={(event) => setItemQuery(event.target.value)} placeholder="Search catalogue" /></label><div className="stock-layout-toggle"><button type="button" className={catalogLayout === 'table' ? 'stock-layout-current' : ''} onClick={() => setCatalogLayout('table')}><ClipboardList size={14} /> Table</button><button type="button" className={catalogLayout === 'cards' ? 'stock-layout-current' : ''} onClick={() => setCatalogLayout('cards')}><Boxes size={14} /> Compact Cards</button></div></div>
+        </div>
+        {itemPageItems.length ? catalogLayout === 'table' ? <div className="table-wrap stock-table-wrap"><table className="stock-table"><thead><tr><th>Item &amp; category</th><th>Type</th><th>Stock level</th><th>Location</th><th>Unit cost</th><th>Billing price</th><th>Status</th><th></th></tr></thead><tbody>
+          {itemPageItems.map((item) => {
+            const low = Number(item.current_stock) <= Number(item.reorder_level);
+            const stockPercent = Number(item.reorder_level) > 0 ? Math.min(100, Math.max(0, Math.round(Number(item.current_stock) / Number(item.reorder_level) * 100))) : 100;
+            return <tr key={item.id} className={item.is_active ? '' : 'stock-row-inactive'}>
+              <td className="stock-item-cell"><strong>{item.name}</strong><small>{item.category}{item.subcategory ? ` · ${item.subcategory}` : ''}</small></td>
+              <td><span className="type-pill">{item.is_consumable ? 'Consumable' : 'Durable asset'}</span></td>
+              <td><div className="stock-level-cell"><div><strong>{item.current_stock} {item.unit_of_measure}</strong><span className={low ? 'stock-pill stock-pill-low' : 'stock-pill'}>{low ? 'Low stock' : 'In stock'}</span></div><div className="stock-meter"><span className={low ? 'stock-meter-low' : ''} style={{ width: `${stockPercent}%` }} /></div><small>Reorder at {item.reorder_level} {item.unit_of_measure}</small></div></td>
+              <td>{item.location || <span className="muted">Unassigned</span>}</td>
+              <td>{item.unit_cost ? currency.format(Number(item.unit_cost)) : <span className="muted">Not set</span>}</td>
+              <td>{item.billing_price ? currency.format(Number(item.billing_price)) : <span className="muted">Not billable</span>}</td>
+              <td><span className={`stock-status ${item.is_active ? 'stock-status-active' : ''}`}><i></i>{item.is_active ? 'Active' : 'Inactive'}</span></td>
+              <td className="stock-action-cell">{role === 'admin' && renderStockActions(item)}</td>
+            </tr>;
+          })}
+        </tbody></table></div> : <div className="stock-grid">
+          {itemPageItems.map((item) => {
+            const low = Number(item.current_stock) <= Number(item.reorder_level);
+            const stockPercent = Number(item.reorder_level) > 0 ? Math.min(100, Math.max(0, Math.round(Number(item.current_stock) / Number(item.reorder_level) * 100))) : 100;
+            return <article className={`stock-card ${item.is_active ? '' : 'stock-card-inactive'}`} key={item.id}>
+              <header className="stock-card-head"><div><span className="type-pill">{item.is_consumable ? 'Consumable' : 'Durable asset'}</span><h3>{item.name}</h3><p>{item.category}{item.subcategory ? ` · ${item.subcategory}` : ''}</p></div>{role === 'admin' && renderStockActions(item)}</header>
+              <div className="stock-card-balance"><div><strong>{item.current_stock} {item.unit_of_measure}</strong><span className={low ? 'stock-low' : 'success-text'}>{low ? 'Low stock' : 'In stock'}</span></div><div className="stock-meter"><span className={low ? 'stock-meter-low' : ''} style={{ width: `${stockPercent}%` }} /></div><small>Reorder at {item.reorder_level} {item.unit_of_measure}</small></div>
+              <dl className="stock-card-meta"><div><dt>Location</dt><dd>{item.location || 'Unassigned'}</dd></div><div><dt>Unit cost</dt><dd>{item.unit_cost ? currency.format(Number(item.unit_cost)) : '—'}</dd></div><div><dt>Stock value</dt><dd>{item.stock_value ? currency.format(Number(item.stock_value)) : '—'}</dd></div><div><dt>Billing price</dt><dd>{item.billing_price ? currency.format(Number(item.billing_price)) : '—'}</dd></div></dl>
+              <footer className="stock-card-foot"><span>{item.department || 'No department'}</span><Status value={item.is_active ? 'ACTIVE' : 'INACTIVE'} /></footer>
+            </article>;
+          })}
+        </div> : <div className="empty-row">No matching inventory items.</div>}
+        <div className="stock-pagination"><span className="muted">Showing {visibleItems.length ? (itemPage - 1) * 12 + 1 : 0}–{Math.min(itemPage * 12, visibleItems.length)} of {visibleItems.length}</span><div className="row-actions"><button type="button" className="secondary-button" disabled={itemPage <= 1} onClick={() => setItemPage((page) => page - 1)}>Previous</button><span className="muted">Page {itemPage} of {itemPageCount}</span><button type="button" className="secondary-button" disabled={itemPage >= itemPageCount} onClick={() => setItemPage((page) => page + 1)}>Next</button></div></div>
+      </section>}
 
+      {section === 'activity' && <>
       <section className="section-card">
-        <div className="section-title"><div><span className="section-index">06</span><div><h2>Recent stock movements</h2><p>Trace receipts and issues in the stock ledger</p></div></div></div>
+        <div className="section-title"><div><span className="section-index">01</span><div><h2>Recent stock movements</h2><p>Trace receipts and issues in the stock ledger</p></div></div></div>
         <div className="table-wrap"><table><thead><tr><th>Date</th><th>Item</th><th>Movement</th><th>Quantity</th><th>Unit cost</th><th>Value</th><th>Balance</th><th>Reference</th><th>Department</th></tr></thead><tbody>{data.movements.length ? data.movements.map((movement) => <tr key={movement.id}><td>{formatDate(movement.created_at)}</td><td>{movement.item}</td><td><Status value={movement.movement_type} />{movement.reason_code && <small className="rejection-note">{movement.reason_code}</small>}</td><td>{movement.quantity}</td><td>{movement.unit_cost ? currency.format(Number(movement.unit_cost)) : '—'}</td><td>{movement.total_value ? currency.format(Number(movement.total_value)) : '—'}</td><td>{movement.balance_after ?? '—'}</td><td>{movement.reference || '—'}</td><td>{movement.department || '—'}</td></tr>) : <EmptyRow columns={9} text="No stock movements recorded." />}</tbody></table></div>
       </section>
 
       <section className="section-card">
-        <div className="section-title"><div><span className="section-index">07</span><div><h2>Consumable consumption by department</h2><p>Issued quantities use the cost recorded when stock left the store</p></div></div></div>
+        <div className="section-title"><div><span className="section-index">02</span><div><h2>Consumable consumption by department</h2><p>Issued quantities use the cost recorded when stock left the store</p></div></div></div>
         <div className="table-wrap"><table><thead><tr><th>Department</th><th>Issues</th><th>Quantity issued</th><th>Issued value</th></tr></thead><tbody>{data.consumption_by_department.length ? data.consumption_by_department.map((row) => <tr key={row.department}><td>{row.department}</td><td>{row.movements}</td><td>{row.quantity}</td><td>{currency.format(Number(row.value))}</td></tr>) : <EmptyRow columns={4} text="No consumable issues recorded yet." />}</tbody></table></div>
       </section>
+      </>}
 
-      {data.recovery_cases.length > 0 && <section className="section-card"><div className="section-title"><div><span className="section-index">08</span><div><h2>Damage, loss and recovery</h2><p>Review damaged or lost assets and their recovery documents</p></div></div></div><div className="table-wrap"><table><thead><tr><th>Asset</th><th>Borrower</th><th>Department</th><th>Quantity</th><th>Condition</th><th>Recovery document</th></tr></thead><tbody>{data.recovery_cases.map((record) => <tr key={record.id}><td>{record.item}</td><td>{record.borrower}</td><td>{record.department}</td><td>{record.quantity}</td><td><Status value={record.status} /></td><td>{record.recovery_receivable_reference ? <a className="text-button success-text" href="/recovery_receivables">Receivable {record.recovery_receivable_reference}</a> : record.recovery_expense_id ? <span className="muted">Legacy {record.recovery_expense_id}</span> : role === 'admin' ? <form action={`/assets/recovery/${record.id}`} method="post" onSubmit={onSubmit}><button className="text-button success-text">Raise recovery receivable</button></form> : 'Awaiting administrator'}</td></tr>)}</tbody></table></div></section>}
+      {section === 'assets' && data.recovery_cases.length > 0 && <section className="section-card"><div className="section-title"><div><span className="section-index">02</span><div><h2>Damage, loss and recovery</h2><p>Review damaged or lost assets and their recovery documents</p></div></div></div><div className="table-wrap"><table><thead><tr><th>Asset</th><th>Borrower</th><th>Department</th><th>Quantity</th><th>Condition</th><th>Recovery document</th></tr></thead><tbody>{data.recovery_cases.map((record) => <tr key={record.id}><td>{record.item}</td><td>{record.borrower}</td><td>{record.department}</td><td>{record.quantity}</td><td><Status value={record.status} /></td><td>{record.recovery_receivable_reference ? <a className="text-button success-text" href="/recovery_receivables">Receivable {record.recovery_receivable_reference}</a> : record.recovery_expense_id ? <span className="muted">Legacy {record.recovery_expense_id}</span> : role === 'admin' ? <form action={`/assets/recovery/${record.id}`} method="post" onSubmit={onSubmit}><button className="text-button success-text">Raise recovery receivable</button></form> : 'Awaiting administrator'}</td></tr>)}</tbody></table></div></section>}
 
       {returnAsset && <Modal title={`Record return for ${returnAsset.item}`} onClose={() => setReturnAssetId('')}>
         <form action={`/assets/return/${returnAsset.id}`} method="post" onSubmit={(event) => { onSubmit(event); setReturnAssetId(''); }} className="form-grid">
@@ -1160,6 +1921,82 @@ function InventoryPage({ data, role, onSubmit, view }) {
         </form>
       </Modal>}
 
+      {actionItem && <Modal title={actionItem.name} description="Choose an action for this item." onClose={() => setActionItemId(null)}>
+        <div className="stock-action-sheet">
+          <p className="stock-action-intro">{actionItem.category}{actionItem.subcategory ? ` · ${actionItem.subcategory}` : ''} · {actionItem.current_stock} {actionItem.unit_of_measure} on hand</p>
+          <button type="button" className="stock-action-row" onClick={() => { setActionItemId(null); openMoveStock(actionItem); }}><span><strong>Move stock</strong><small>Transfer part of the stock to another store</small></span><span className="stock-action-chevron">›</span></button>
+          <button type="button" className="stock-action-row" onClick={() => { setActionItemId(null); setEditItemId(actionItem.id); }}><span><strong>Edit item</strong><small>Change item details, prices, or location</small></span><span className="stock-action-chevron">›</span></button>
+          <form action={`/inventory/${actionItem.id}/toggle`} method="post" onSubmit={onSubmit}><button type="submit" className="stock-action-row"><span><strong>{actionItem.is_active ? 'Deactivate item' : 'Activate item'}</strong><small>{actionItem.is_active ? 'Hide it from new stock movements' : 'Make it available again'}</small></span><span className="stock-action-chevron">›</span></button></form>
+          <form action={`/inventory/${actionItem.id}/delete`} method="post" onSubmit={(event) => { if (!window.confirm(`Delete ${actionItem.name}? Items with stock history cannot be deleted.`)) event.preventDefault(); else onSubmit(event); }}><button type="submit" className="stock-action-row stock-action-danger"><span><strong>Delete item</strong><small>Only items with no stock or history</small></span><span className="stock-action-chevron">›</span></button></form>
+        </div>
+      </Modal>}
+
+      {editLocation && <Modal title={`Edit ${editLocation.name}`} onClose={() => setEditLocationId(null)}>
+        <form action={`/inventory/locations/${editLocation.id}/edit`} method="post" onSubmit={onSubmit} className="form-grid">
+          <FormSection title="Store location" description="Rename the location or stop it appearing in new movements.">
+            <FormField label="Location name" name="name" maxLength="100" defaultValue={editLocation.name} required />
+            <label className="location-active"><input type="checkbox" name="is_active" defaultChecked={editLocation.is_active} /> Active location</label>
+          </FormSection>
+          <ModalActions onCancel={() => setEditLocationId(null)} submitLabel="Save location" />
+        </form>
+      </Modal>}
+
+      {moveItem && <Modal title={`Move stock — ${moveItem.name}`} onClose={() => setMoveItemId(null)}>
+        <form action={`/inventory/${moveItem.id}/move-stock`} method="post" onSubmit={(event) => { onSubmit(event); setMoveItemId(null); }} className="form-grid">
+          <FormSection title="Stock movement" description="Move part of the stock without changing the total on hand.">
+            <label>From location<select name="source_location_id" value={moveSourceId} onChange={(event) => { setMoveSourceId(event.target.value); if (event.target.value === moveDestinationId) { const next = (data.locations || []).find((location) => location.is_active && String(location.id) !== event.target.value); setMoveDestinationId(next ? String(next.id) : ''); } }} required>{moveBalances.map((location) => <option key={location.id} value={location.id}>{location.name} · {location.quantity} {moveItem.unit_of_measure}</option>)}</select></label>
+            <label>To location<select name="destination_location_id" value={moveDestinationId} onChange={(event) => setMoveDestinationId(event.target.value)} required>{moveDestinations.map((location) => <option key={location.id} value={location.id}>{location.name}</option>)}</select></label>
+            <FormField label={`Quantity (${moveItem.unit_of_measure})`} name="quantity" type="number" min="0.001" max={moveSource?.quantity || 0} step="0.001" defaultValue="1" required />
+            <p className="full muted">Available at source: {moveSource ? `${moveSource.quantity} ${moveItem.unit_of_measure}` : 'no stock'}. Total on hand stays {moveItem.current_stock} {moveItem.unit_of_measure}.</p>
+          </FormSection>
+          <ModalActions onCancel={() => setMoveItemId(null)} submitLabel="Move stock" />
+        </form>
+      </Modal>}
+
+      {editItem && <Modal wide title={`Edit ${editItem.name}`} onClose={() => setEditItemId('')}>
+        <form action={`/inventory/${editItem.id}/edit`} method="post" onSubmit={(event) => { onSubmit(event); setEditItemId(''); }} className="form-grid">
+          <FormSection title="Item details" description="Name, category, and how the item is tracked">
+            <FormField label="Item name" name="name" maxLength="120" defaultValue={editItem.name} required />
+            <label>Category<select name="category" defaultValue={editItem.category}>{Object.keys(categories).map((name) => <option key={name}>{name}</option>)}{!Object.keys(categories).includes(editItem.category) && <option value={editItem.category}>{editItem.category}</option>}</select></label>
+            <FormField label="Subcategory" name="subcategory" maxLength="60" defaultValue={editItem.subcategory || ''} required />
+            <FormField label="Unit of measure" name="unit_of_measure" maxLength="30" defaultValue={editItem.unit_of_measure} required />
+            <label>Item type<select name="is_consumable" defaultValue={editItem.is_consumable ? 'true' : 'false'}><option value="true">Consumable</option><option value="false">Durable asset</option></select></label>
+          </FormSection>
+          <FormSection title="Stock settings" description="Reorder level, prices, supplier, and store location">
+            <FormField label="Reorder level" name="reorder_level" type="number" min="0" step="0.001" defaultValue={editItem.reorder_level} required />
+            <FormField label="Unit cost (KSh)" name="unit_cost" type="number" min="0" step="0.01" defaultValue={editItem.unit_cost || ''} />
+            <FormField label="Guest billing price (KSh)" name="billing_price" type="number" min="0" step="0.01" defaultValue={editItem.billing_price || ''} />
+            <label>Preferred supplier<select name="preferred_supplier_id" defaultValue={editItem.preferred_supplier_id || ''}><option value="">No preferred supplier</option>{(data.suppliers || []).map((supplier) => <option key={supplier.id} value={supplier.id}>{supplier.name}</option>)}</select></label>
+            <label>Store location<select name="location_id" defaultValue={editItem.location_id || ''}><option value="">Unassigned location</option>{(data.locations || []).map((location) => <option key={location.id} value={location.id}>{location.name}</option>)}</select></label>
+            <p className="full muted">Current stock is {editItem.current_stock} {editItem.unit_of_measure}. Use Physical count to change stock.</p>
+          </FormSection>
+          <FormSection title="Purchasing" description="How the item is bought and converted to base units">
+            <FormField label="Purchase unit" name="purchase_unit" maxLength="30" defaultValue={editItem.purchase_unit || 'Units'} required />
+            <FormField label="Units per purchase unit" name="units_per_purchase_unit" type="number" min="0.001" step="0.001" defaultValue={editItem.units_per_purchase_unit || 1} required />
+          </FormSection>
+          <ModalActions onCancel={() => setEditItemId('')} submitLabel="Save item" />
+        </form>
+      </Modal>}
+
+      {locationDetail && <Modal wide title={`${locationDetail.name} stock`} onClose={() => setLocationDetailId(null)}>
+        <div className="location-detail">
+          <div className="location-detail-head">
+            <label className="catalog-search"><Search size={16} /><input value={locationQuery} onChange={(event) => { setLocationQuery(event.target.value); setLocationPage(1); }} placeholder="Search items in this location" /></label>
+            <span className="muted">{locationItems.length} item(s) · {currency.format(Number(locationDetail.total_value || 0))}</span>
+          </div>
+          <div className="table-wrap">
+            <table><thead><tr><th>Item</th><th>Quantity</th><th>Value</th></tr></thead><tbody>
+              {locationPageItems.length ? locationPageItems.map((entry) => <tr key={entry.id}><td>{entry.name}</td><td>{entry.quantity} {entry.unit_of_measure}</td><td>{currency.format(Number(entry.value || 0))}</td></tr>) : <EmptyRow columns={3} text="No matching items in this location." />}
+            </tbody></table>
+          </div>
+          <div className="location-pagination">
+            <button type="button" className="secondary-button" disabled={locationPage <= 1} onClick={() => setLocationPage((page) => page - 1)}>Previous</button>
+            <span className="muted">Page {locationPage} of {locationPageCount}</span>
+            <button type="button" className="secondary-button" disabled={locationPage >= locationPageCount} onClick={() => setLocationPage((page) => page + 1)}>Next</button>
+          </div>
+        </div>
+      </Modal>}
+
       {modal && <Modal wide={modal === 'add'} title={{ add: 'Add store item', request: 'New consumable requisition', transfer: 'Issue a durable asset', receive: 'Receive stock', count: 'Record physical count', location: 'Add store location' }[modal]} onClose={() => setModal('')}>
         {modal === 'add' && <form action="/inventory/add" method="post" onSubmit={(event) => { onSubmit(event); setModal(''); }} className="form-grid">
           <FormSection title="Item details" description="Name, category, and the unit used to issue stock">
@@ -1174,7 +2011,8 @@ function InventoryPage({ data, role, onSubmit, view }) {
             <label>Units per purchase unit<input name="units_per_purchase_unit" type="number" min="0.001" step="0.001" defaultValue="1" required /></label>
             <label>Opening quantity (base units)<input name="current_stock" type="number" min="0" step="0.001" defaultValue="0" required /></label>
             <label>Reorder level<input name="reorder_level" type="number" min="0" step="0.001" defaultValue="10" required /></label>
-            <label className="full">Opening unit cost (required when opening stock is above zero)<input name="unit_cost" type="number" min="0.01" step="0.01" /></label>
+            <label className="full">Opening unit cost (optional)<input name="unit_cost" type="number" min="0.01" step="0.01" /></label>
+            <label className="full">Guest billing price (optional)<input name="billing_price" type="number" min="0" step="0.01" placeholder="Price per unit when billed to a guest" /></label>
           </FormSection>
           <FormSection title="Supplier and location" description="Optional defaults used for reorder suggestions and stock movements">
             <label>Preferred supplier<select name="preferred_supplier_id" defaultValue=""><option value="">No preferred supplier</option>{(data.suppliers || []).filter((supplier) => supplier.is_active).map((supplier) => <option key={supplier.id} value={supplier.id}>{supplier.name}</option>)}</select></label>
@@ -1209,8 +2047,9 @@ function InventoryPage({ data, role, onSubmit, view }) {
           <ModalActions onCancel={() => setModal('')} submitLabel="Issue asset" />
         </form>}
         {modal === 'receive' && <form action="/inventory/receive" method="post" onSubmit={(event) => { onSubmit(event); setModal(''); }} className="form-grid">
-          <FormSection title="Receipt" description="Item and quantity received">
-            <label className="full">Item<select name="item_id" required><option value="">Select item</option>{data.items.map((item) => <option key={item.id} value={item.id}>{item.name} ({item.current_stock} on hand)</option>)}</select></label>
+          <FormSection title="Receipt" description="Item, receiving store, and quantity received">
+            <label className="full">Item<select name="item_id" required><option value="">Select item</option>{data.items.map((item) => <option key={item.id} value={item.id}>{item.name} ({item.current_stock} on hand){item.location ? ` · ${item.location}` : ''}</option>)}</select></label>
+            <label className="full">Receiving store<select name="location_id" required defaultValue={(data.locations || []).find((location) => location.is_active && location.name === 'Main Store')?.id || ''}><option value="">Select store</option>{(data.locations || []).filter((location) => location.is_active).map((location) => <option key={location.id} value={location.id}>{location.name}</option>)}</select></label>
             <label>Quantity received<input name="quantity" type="number" min="0.001" step="0.001" required /></label>
             <label>Quantity entered in<select name="quantity_uom" defaultValue="base"><option value="base">Base unit</option><option value="purchase">Purchase unit</option></select></label>
           </FormSection>
@@ -1234,8 +2073,8 @@ function InventoryPage({ data, role, onSubmit, view }) {
   );
 }
 
-function Modal({ title, children, onClose, wide = false }) {
-  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className={`modal ${wide ? 'modal-wide' : ''}`} role="dialog" aria-modal="true" aria-label={title}><header><div><h2>{title}</h2><p>This change goes into the store ledger.</p></div><button className="icon-button" onClick={onClose} aria-label="Close"><X size={18} /></button></header>{children}</section></div>;
+function Modal({ title, children, onClose, wide = false, description = '' }) {
+  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className={`modal ${wide ? 'modal-wide' : ''}`} role="dialog" aria-modal="true" aria-label={title}><header><div><h2>{title}</h2>{description && <p>{description}</p>}</div><button className="icon-button" onClick={onClose} aria-label="Close"><X size={18} /></button></header>{children}</section></div>;
 }
 
 function ModalActions({ onCancel, submitLabel = 'Save and continue', destructive = false }) {
@@ -1244,8 +2083,14 @@ function ModalActions({ onCancel, submitLabel = 'Save and continue', destructive
 
 function Status({ value }) {
   const normal = (value || '').toUpperCase();
-  const color = ['ISSUED', 'IN', 'RETURNED_GOOD', 'APPROVED', 'IN_USE', 'IN_STORE', 'ACTIVE', 'RECEIVED', 'MATCHED', 'FULLY_RETURNED'].includes(normal) ? 'green' : ['OUT'].includes(normal) ? 'blue' : ['DAMAGED_LOST', 'REJECTED', 'DISPOSED', 'LOST', 'VARIANCE'].includes(normal) ? 'red' : 'amber';
-  const label = (value || 'Unknown').replaceAll('_', ' ');
+  const color = ['ISSUED', 'IN', 'RETURNED_GOOD', 'APPROVED', 'IN_USE', 'IN_STORE', 'ACTIVE', 'RECEIVED', 'MATCHED', 'FULLY_RETURNED'].includes(normal) ? 'green' : ['OUT'].includes(normal) ? 'blue' : ['DAMAGED_LOST', 'REJECTED', 'DISPOSED', 'LOST', 'VARIANCE', 'VOID'].includes(normal) ? 'red' : 'amber';
+  const labels = {
+    'Pending Approval': 'Awaiting approval',
+    'Pending Purchase': 'Approved · awaiting payment',
+    'Partially Paid': 'Partially paid',
+    'NOT_REQUIRED': 'Receipt not required'
+  };
+  const label = labels[value] || (value || 'Unknown').replaceAll('_', ' ');
   return <span className={`status status-${color}`}>{label}</span>;
 }
 

@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 import os
 import csv
 import io
+import json
 import math
 import random
 import re
@@ -20,6 +21,8 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from xml.sax.saxutils import escape
 from werkzeug.utils import secure_filename
 from werkzeug.security import check_password_hash, generate_password_hash
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Font, PatternFill, Alignment
 
 app = Flask(__name__)
 configured_secret_key = os.environ.get('FLASK_SECRET_KEY')
@@ -140,6 +143,9 @@ class Service(db.Model):
     name = db.Column(db.String(100), primary_key=True)
     price = db.Column(db.Float, nullable=False)
     account_number = db.Column(db.String(50), nullable=True)
+    charge_per_guest = db.Column(
+        db.Boolean, nullable=False, default=False, server_default='0'
+    )
 
 class Transaction(db.Model):
     __tablename__ = 'transactions'
@@ -148,6 +154,9 @@ class Transaction(db.Model):
     customer_name = db.Column(db.String(120), nullable=False)
     category = db.Column(db.String(100), nullable=False)
     pax = db.Column(db.Integer, nullable=False, default=1)
+    guest_pax = db.Column(
+        db.Integer, nullable=False, default=1, server_default='1'
+    )
     amount = db.Column(db.String(32), nullable=False)
     status = db.Column(db.String(20), nullable=False, default='Pending')
     payment_method = db.Column(db.String(30), nullable=False, default='Unpaid')
@@ -155,6 +164,33 @@ class Transaction(db.Model):
     account_number = db.Column(db.String(50), nullable=True)
     created_by = db.Column(db.String(64), nullable=True)
     confirmed_by = db.Column(db.String(64), nullable=True)
+    voided_at = db.Column(db.DateTime, nullable=True)
+    voided_by = db.Column(db.String(64), nullable=True)
+    void_reason = db.Column(db.String(500), nullable=True)
+    is_legacy = db.Column(db.Boolean, nullable=False, default=False, server_default='0')
+
+    lines = db.relationship(
+        'TransactionLine', back_populates='transaction',
+        cascade='all, delete-orphan'
+    )
+
+class TransactionLine(db.Model):
+    __tablename__ = 'transaction_lines'
+    id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+    transaction_id = db.Column(
+        db.String(32), db.ForeignKey('transactions.id'), nullable=False
+    )
+    line_no = db.Column(db.Integer, nullable=False, default=1)
+    service_name = db.Column(db.String(100), nullable=False)
+    inventory_item_id = db.Column(
+        db.Integer, db.ForeignKey('inventory_items.id'), nullable=True
+    )
+    account_number = db.Column(db.String(50), nullable=True)
+    quantity = db.Column(db.Integer, nullable=False, default=1)
+    unit_price = db.Column(db.Numeric(12, 2), nullable=False, default=0)
+    amount = db.Column(db.Numeric(16, 2), nullable=False, default=0)
+
+    transaction = db.relationship('Transaction', back_populates='lines')
 
 class Expense(db.Model):
     __tablename__ = 'expenses'
@@ -324,6 +360,27 @@ class Department(db.Model):
     def __repr__(self):
         return f"<Department {self.name}>"
 
+class AppSetting(db.Model):
+    __tablename__ = 'app_settings'
+    key = db.Column(db.String(64), primary_key=True)
+    value = db.Column(db.String(255), nullable=True)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_by = db.Column(db.String(64), nullable=True)
+
+def get_setting(key, default=None):
+    setting = db.session.get(AppSetting, key)
+    return setting.value if setting and setting.value is not None else default
+
+def set_setting(key, value, updated_by=None):
+    setting = db.session.get(AppSetting, key)
+    if not setting:
+        setting = AppSetting(key=key)
+        db.session.add(setting)
+    setting.value = value
+    setting.updated_by = updated_by
+    setting.updated_at = datetime.utcnow()
+    return setting
+
 class InventoryLocation(db.Model):
     __tablename__ = 'inventory_locations'
     id = db.Column(db.Integer, primary_key=True)
@@ -346,6 +403,7 @@ class InventoryItem(db.Model):
     current_stock = db.Column(db.Numeric(14, 3), nullable=False, default=0)
     reorder_level = db.Column(db.Numeric(14, 3), nullable=False, default=10)
     unit_cost = db.Column(db.Numeric(10, 2), nullable=True)
+    billing_price = db.Column(db.Numeric(12, 2), nullable=True)
     department_id = db.Column(db.Integer, db.ForeignKey('department.id'), nullable=True)
     preferred_supplier_id = db.Column(
         db.Integer, db.ForeignKey('suppliers.id'), nullable=True
@@ -367,6 +425,13 @@ class InventoryItem(db.Model):
     def __repr__(self):
         item_type = 'Consumable' if self.is_consumable else 'Asset'
         return f"<InventoryItem {self.name} ({item_type})>"
+
+class InventoryImportBatch(db.Model):
+    __tablename__ = 'inventory_import_batches'
+    id = db.Column(db.String(32), primary_key=True)
+    created_by = db.Column(db.String(64), nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    payload = db.Column(db.Text, nullable=False)
 
 class StoreRequisition(db.Model):
     __tablename__ = 'store_requisitions'
@@ -725,7 +790,8 @@ def init_db():
                 'units_per_purchase_unit': 'NUMERIC(14, 3) NOT NULL DEFAULT 1',
                 'is_active': 'BOOLEAN NOT NULL DEFAULT TRUE',
                 'preferred_supplier_id': 'INTEGER',
-                'location_id': 'INTEGER'
+                'location_id': 'INTEGER',
+                'billing_price': 'NUMERIC(12, 2)'
             },
             'payment_history': {
                 'invoice_ref': 'VARCHAR(50)',
@@ -737,10 +803,19 @@ def init_db():
                 'payment_terms_days': 'INTEGER NOT NULL DEFAULT 30'
             },
             'services': {
-                'account_number': 'VARCHAR(50)'
+                'account_number': 'VARCHAR(50)',
+                'charge_per_guest': 'BOOLEAN NOT NULL DEFAULT 0'
             },
             'transactions': {
-                'account_number': 'VARCHAR(50)'
+                'account_number': 'VARCHAR(50)',
+                'guest_pax': 'INTEGER NOT NULL DEFAULT 1',
+                'voided_at': 'DATETIME',
+                'voided_by': 'VARCHAR(64)',
+                'void_reason': 'VARCHAR(500)',
+                'is_legacy': 'BOOLEAN NOT NULL DEFAULT 0'
+            },
+            'transaction_lines': {
+                'inventory_item_id': 'INTEGER'
             },
             'store_requisitions': {
                 'submitted_by': 'VARCHAR(64)',
@@ -847,6 +922,15 @@ def init_db():
                     'Service account-number index was not created because '
                     'duplicate account numbers already exist.'
                 )
+        legacy_backfill = Transaction.query.filter(
+            Transaction.is_legacy.is_(False),
+            Transaction.customer_name.like('% (Legacy)')
+        ).all()
+        for legacy in legacy_backfill:
+            legacy.is_legacy = True
+        if legacy_backfill:
+            db.session.commit()
+
         default_location = InventoryLocation.query.filter_by(
             name='Main Store'
         ).first()
@@ -1137,21 +1221,22 @@ def init_db():
         # Seed default services if empty. Account numbers are used on
         # M-Pesa payment instructions and can be changed from Service Pricing.
         default_services = {
-            'Temporary Guest Fee': (200.0, 'GUEST'),
-            'Swimming Fee': (200.0, 'SWIM'),
-            'Sports Fee': (150.0, 'SPORTS'),
-            'Hiring Fee': (300.0, 'HIRING')
+            'Temporary Guest Fee': (200.0, 'GUEST', True),
+            'Swimming Fee': (200.0, 'SWIM', True),
+            'Sports Fee': (150.0, 'SPORTS', True),
+            'Hiring Fee': (300.0, 'HIRING', False)
         }
         if not Service.query.first():
-            for name, (price, account_number) in default_services.items():
+            for name, (price, account_number, per_guest) in default_services.items():
                 db.session.add(Service(
                     name=name,
                     price=price,
-                    account_number=account_number
+                    account_number=account_number,
+                    charge_per_guest=per_guest
                 ))
             db.session.commit()
         else:
-            for name, (_, account_number) in default_services.items():
+            for name, (_, account_number, _) in default_services.items():
                 service = db.session.get(Service, name)
                 if service and not service.account_number:
                     service.account_number = account_number
@@ -1340,10 +1425,7 @@ def capitalize_tracking_asset(tracking, unit_cost=None, transfer_item_id=None):
         or total_cost < FIXED_ASSET_CAPITALIZATION_THRESHOLD
     ):
         return None
-    acquisition_date = (
-        tracking.borrowed_at.date()
-        if tracking.borrowed_at else datetime.now().date()
-    )
+    acquisition_date = datetime.now().date()
     asset = FixedAsset(
         asset_tag=generate_fixed_asset_tag(),
         name=item.name,
@@ -1963,56 +2045,229 @@ def analytics():
 def create_bill():
     if 'user' not in session:
         return redirect(url_for('login'))
-        
+
     services = get_services()
-    category = request.form.get('category', '').strip()
     customer_name = request.form.get('customer_name', '').strip()
-    try:
-        pax = int(request.form.get('pax', ''))
-    except ValueError:
-        flash("Enter a valid guest quantity.", "error")
-        return redirect(url_for('index'))
-    if pax < 1 or not customer_name or len(customer_name) > 120 or category not in services:
-        flash("Enter valid billing details.", "error")
-        return redirect(url_for('index'))
+    line_kinds = request.form.getlist('line_kind[]')
+    line_refs = request.form.getlist('line_ref[]')
+    service_names = request.form.getlist('service[]')
+    quantities = request.form.getlist('quantity[]')
+    custom_amounts = request.form.getlist('custom_amount[]')
+    custom_account = request.form.get('mpesa_account', '').strip().upper()
+    had_line_form = bool(line_kinds or line_refs or service_names)
 
-    custom_amount = request.form.get('custom_amount', '').strip()
-    try:
-        total_amount = (
-            Decimal(custom_amount)
-            if custom_amount
-            else Decimal(pax) * Decimal(str(services[category]))
-        ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-    except InvalidOperation:
-        flash("Bill amount must be a valid number.", "error")
-        return redirect(url_for('index'))
+    if line_kinds and line_refs:
+        pass
+    elif service_names:
+        line_kinds = ['service'] * len(service_names)
+        line_refs = service_names
+    else:
+        line_kinds = ['service']
+        line_refs = [request.form.get('category', '').strip()]
+        quantities = [request.form.get('pax', '')]
+        custom_amounts = [request.form.get('custom_amount', '')]
+
     if (
-        not total_amount.is_finite() or total_amount <= 0
-        or total_amount > Decimal('999999999.99')
+        not customer_name or len(customer_name) > 120
+        or not line_kinds or len(line_kinds) != len(line_refs)
+        or len(line_kinds) != len(quantities)
     ):
-        flash("Bill amount must be between 0.01 and 999,999,999.99.", "error")
-        return redirect(url_for('index'))
+        flash("Enter a guest name and at least one bill line.", "error")
+        return redirect(url_for('billing_panel'))
+    if custom_account and not re.fullmatch(r'[A-Z0-9][A-Z0-9 _-]{0,49}', custom_account):
+        flash("Enter a valid custom M-Pesa account number.", "error")
+        return redirect(url_for('billing_panel'))
 
-    service = db.session.get(Service, category)
-    new_id = generate_prefixed_id('SERVICE_BILL', category)
-    display_name = f"{customer_name} ({pax} Pax)" if pax > 1 else customer_name
+    lines_data = []
+    total_amount = Decimal('0.00')
+    for index, raw_kind in enumerate(line_kinds):
+        kind = (raw_kind or '').strip().lower()
+        ref = (line_refs[index] or '').strip()
+        try:
+            quantity = int(quantities[index])
+        except (TypeError, ValueError):
+            quantity = 0
+        if quantity < 1 or quantity > 100000:
+            flash(f"Enter a valid quantity on line {index + 1}.", "error")
+            return redirect(url_for('billing_panel'))
+
+        raw_custom = (
+            custom_amounts[index].strip()
+            if index < len(custom_amounts) and custom_amounts[index]
+            else ''
+        )
+        item = None
+        service = None
+        if kind == 'inventory':
+            try:
+                item_id = int(ref)
+            except (TypeError, ValueError):
+                item_id = 0
+            item = db.session.get(InventoryItem, item_id) if item_id else None
+            if (
+                not item or not item.is_active
+                or item.billing_price is None
+                or Decimal(str(item.billing_price)) <= 0
+            ):
+                flash(f"Select a billable store item on line {index + 1}.", "error")
+                return redirect(url_for('billing_panel'))
+            service_name = item.name
+            account_number = None
+            unit_price = Decimal(str(item.billing_price)).quantize(
+                Decimal('0.01'), rounding=ROUND_HALF_UP
+            )
+        elif kind == 'service':
+            service_name = ref
+            if service_name not in services:
+                flash(f"Select a valid service on line {index + 1}.", "error")
+                return redirect(url_for('billing_panel'))
+            service = db.session.get(Service, service_name)
+            account_number = (
+                service.account_number
+                if service and service.account_number else None
+            )
+            unit_price = Decimal(str(services[service_name])).quantize(
+                Decimal('0.01'), rounding=ROUND_HALF_UP
+            )
+        else:
+            flash(f"Select a valid bill line type on line {index + 1}.", "error")
+            return redirect(url_for('billing_panel'))
+
+        try:
+            if raw_custom:
+                line_amount = Decimal(raw_custom).quantize(
+                    Decimal('0.01'), rounding=ROUND_HALF_UP
+                )
+                if not line_amount.is_finite() or line_amount <= 0:
+                    raise InvalidOperation
+                unit_price = (line_amount / quantity).quantize(
+                    Decimal('0.01'), rounding=ROUND_HALF_UP
+                )
+            else:
+                line_amount = (unit_price * quantity).quantize(
+                    Decimal('0.01'), rounding=ROUND_HALF_UP
+                )
+        except (InvalidOperation, ValueError):
+            flash(f"Enter a valid amount on line {index + 1}.", "error")
+            return redirect(url_for('billing_panel'))
+        if (
+            not line_amount.is_finite() or line_amount <= 0
+            or line_amount > Decimal('999999999.99')
+        ):
+            flash(f"The amount on line {index + 1} is outside the supported range.", "error")
+            return redirect(url_for('billing_panel'))
+
+        lines_data.append({
+            'service_name': service_name,
+            'inventory_item_id': item.id if item else None,
+            'item': item,
+            'account_number': account_number,
+            'quantity': quantity,
+            'unit_price': unit_price,
+            'amount': line_amount
+        })
+        total_amount += line_amount
+
+    if total_amount <= 0 or total_amount > Decimal('999999999.99'):
+        flash("The bill total is outside the supported range.", "error")
+        return redirect(url_for('billing_panel'))
+
+    raw_guest_pax = request.form.get('guest_pax', '').strip()
+    if raw_guest_pax:
+        try:
+            guest_pax = int(raw_guest_pax)
+        except (TypeError, ValueError):
+            guest_pax = 0
+    elif had_line_form:
+        guest_pax = 1
+    else:
+        guest_pax = int(quantities[0])
+    if guest_pax < 1 or guest_pax > 100000:
+        flash("Enter a valid number of guests.", "error")
+        return redirect(url_for('billing_panel'))
+
+    required_stock = {}
+    for line in lines_data:
+        if line['inventory_item_id']:
+            required_stock[line['inventory_item_id']] = (
+                required_stock.get(line['inventory_item_id'], 0)
+                + line['quantity']
+            )
+    for item_id, quantity in required_stock.items():
+        item = db.session.get(InventoryItem, item_id)
+        if not item or item.current_stock < quantity:
+            available = item.current_stock if item else 0
+            flash(
+                f"Only {available} units of {item.name if item else 'the item'} "
+                f"are available for line quantity {quantity}.",
+                "error"
+            )
+            return redirect(url_for('billing_panel'))
+
+    distinct_services = {line['service_name'] for line in lines_data}
+    category = (
+        lines_data[0]['service_name']
+        if len(distinct_services) == 1 else 'Multiple services'
+    )
+    accounts = [line['account_number'] for line in lines_data]
+    account_number = custom_account or (
+        accounts[0]
+        if accounts and all(accounts) and len(set(accounts)) == 1 else None
+    )
+    new_id = generate_prefixed_id('SERVICE_BILL', lines_data[0]['service_name'])
+    total_pax = sum(line['quantity'] for line in lines_data)
+    display_name = f"{customer_name} ({guest_pax} Pax)" if guest_pax > 1 else customer_name
+
+    for item_id, quantity in required_stock.items():
+        item = db.session.get(InventoryItem, item_id)
+        prior_stock = item.current_stock
+        new_stock = prior_stock - quantity
+        updated = db.session.execute(
+            update(InventoryItem)
+            .where(
+                InventoryItem.id == item_id,
+                InventoryItem.current_stock >= quantity
+            )
+            .values(current_stock=new_stock)
+        )
+        if updated.rowcount != 1:
+            db.session.rollback()
+            flash(
+                f"Stock for {item.name} changed while the bill was being created. Try again.",
+                "error"
+            )
+            return redirect(url_for('billing_panel'))
+        record_stock_movement(
+            item, 'OUT', quantity, f'Bill {new_id}',
+            unit_cost=item_unit_cost(item), balance_after=new_stock,
+            reason_code='BILL'
+        )
 
     new_tx = Transaction(
         id=new_id,
         date=datetime.now().strftime('%Y-%m-%d %H:%M'),
         customer_name=display_name,
         category=category,
-        pax=pax,
+        pax=total_pax,
+        guest_pax=guest_pax,
         amount=f"{total_amount:.2f}",
         status='Pending',
         payment_method='Unpaid',
         reference='Pending',
-        account_number=(
-            service.account_number if service and service.account_number else None
-        ),
+        account_number=account_number,
         created_by=session.get('user'),
         confirmed_by='N/A'
     )
+    for index, line in enumerate(lines_data, start=1):
+        new_tx.lines.append(TransactionLine(
+            line_no=index,
+            service_name=line['service_name'],
+            inventory_item_id=line['inventory_item_id'],
+            account_number=line['account_number'],
+            quantity=line['quantity'],
+            unit_price=line['unit_price'],
+            amount=line['amount']
+        ))
     db.session.add(new_tx)
     db.session.commit()
     return redirect(url_for('view_invoice', tx_id=new_id))
@@ -2033,9 +2288,45 @@ def view_invoice(tx_id):
     return render_template(
         'invoice.html',
         tx=tx,
-        paybill=PAYBILL_NUMBER,
-        mpesa_account=mpesa_account
+        paybill=get_setting('mpesa_paybill', PAYBILL_NUMBER),
+        mpesa_account=mpesa_account,
+        role=session.get('role')
     )
+
+@app.route('/invoice/<tx_id>/void', methods=['POST'])
+def void_bill(tx_id):
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+    tx = Transaction.query.get(tx_id)
+    if not tx:
+        return "Bill not found", 404
+    if tx.status != 'Pending':
+        flash("Only pending bills can be voided.", "error")
+        return redirect(url_for('view_invoice', tx_id=tx_id))
+    reason = request.form.get('reason', '').strip()
+    if not reason or len(reason) > 500:
+        flash("Enter a void reason of 500 characters or fewer.", "error")
+        return redirect(url_for('view_invoice', tx_id=tx_id))
+    tx.status = 'Void'
+    tx.voided_at = datetime.utcnow()
+    tx.voided_by = session.get('user')
+    tx.void_reason = reason
+    for line in tx.lines:
+        if not line.inventory_item_id:
+            continue
+        item = db.session.get(InventoryItem, line.inventory_item_id)
+        if not item:
+            continue
+        new_stock = item.current_stock + line.quantity
+        item.current_stock = new_stock
+        record_stock_movement(
+            item, 'IN', line.quantity, f'Void {tx.id}',
+            unit_cost=item_unit_cost(item), balance_after=new_stock,
+            reason_code='BILL_VOID'
+        )
+    db.session.commit()
+    flash(f"Bill {tx.id} voided.", "success")
+    return redirect(url_for('view_invoice', tx_id=tx_id))
 
 @app.route('/confirm_payment/<tx_id>', methods=['POST'])
 def confirm_payment(tx_id):
@@ -2101,6 +2392,15 @@ def admin_panel():
         return render_template('react_app.html')
     return render_template('admin.html', users=get_users(), user=session.get('user'), role=session.get('role'))
 
+@app.route('/admin/legacy-bills')
+def legacy_bills_panel():
+    if 'user' not in session or session.get('role') != 'admin':
+        flash('Administrator access required.', 'error')
+        return redirect(url_for('index'))
+    if os.path.isfile(os.path.join(app.static_folder, 'react', 'assets', 'index.js')):
+        return render_template('react_app.html')
+    return redirect(url_for('admin_panel'))
+
 @app.route('/admin/users/<username>/update', methods=['POST'])
 def update_user(username):
     if 'user' not in session or session.get('role') != 'admin':
@@ -2160,6 +2460,7 @@ def manage_services():
             name = request.form.get('service_name', '').strip()
             account_number = request.form.get('account_number', '').strip()
             raw_price = request.form.get('price', '').strip()
+            charge_per_guest = request.form.get('charge_per_guest') == 'on'
             try:
                 price = Decimal(raw_price)
             except InvalidOperation:
@@ -2180,7 +2481,8 @@ def manage_services():
                 db.session.add(Service(
                     name=name,
                     price=float(price),
-                    account_number=account_number or None
+                    account_number=account_number or None,
+                    charge_per_guest=charge_per_guest
                 ))
                 db.session.commit()
                 flash(f"Service '{name}' added.", "success")
@@ -2199,6 +2501,7 @@ def manage_services():
             new_name = request.form.get('new_name', '').strip()
             raw_account = request.form.get('account_number')
             raw_price = request.form.get('price', '').strip()
+            charge_per_guest = request.form.get('charge_per_guest') == 'on'
             service = db.session.get(Service, old_name)
             try:
                 price = Decimal(raw_price)
@@ -2228,6 +2531,7 @@ def manage_services():
                 service.name = new_name
                 service.price = float(price)
                 service.account_number = account_number
+                service.charge_per_guest = charge_per_guest
                 db.session.commit()
                 flash(f"Service '{new_name}' updated.", "success")
             elif conflicting_account:
@@ -2258,6 +2562,19 @@ def manage_services():
         user=session.get('user'),
         role=session.get('role')
     )
+
+@app.route('/admin/mpesa', methods=['POST'])
+def update_mpesa_paybill():
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+    paybill = re.sub(r'\s+', '', request.form.get('mpesa_paybill', ''))
+    if not re.fullmatch(r'\d{3,10}', paybill):
+        flash('Enter a valid M-Pesa Paybill number using 3 to 10 digits.', 'error')
+        return redirect(url_for('admin_panel'))
+    set_setting('mpesa_paybill', paybill, session.get('user'))
+    db.session.commit()
+    flash('M-Pesa Paybill updated. New bills will use this number.', 'success')
+    return redirect(url_for('admin_panel'))
 
 @app.route('/admin/add_user', methods=['POST'])
 def add_user():
@@ -2310,6 +2627,7 @@ def clear_operational_data():
         return redirect(url_for('admin_panel'))
 
     deletion_order = [
+        ('inventory import batches', InventoryImportBatch),
         ('attendance records', Attendance),
         ('staff records', Staff),
         ('recovery settlements', RecoverySettlement),
@@ -2320,6 +2638,7 @@ def clear_operational_data():
         ('purchase order lines', ExpenseLine),
         ('payment records', PaymentHistory),
         ('procurement documents', Expense),
+        ('guest bill lines', TransactionLine),
         ('sales transactions', Transaction),
         ('asset transfer items', TransferItem),
         ('asset tracking records', AssetTracking),
@@ -2346,54 +2665,284 @@ def clear_operational_data():
     flash(f"Operational data cleared: {summary}. User accounts, service pricing, suppliers, store locations, and departments were retained.", "success")
     return redirect(url_for('admin_panel'))
 
-@app.route('/admin/import_legacy_bill', methods=['POST'])
-def import_legacy_bill():
+LEGACY_BILL_HEADERS = [
+    ('Customer Name', 'customer_name'),
+    ('Historical Date', 'historical_date'),
+    ('Service / Category', 'category'),
+    ('Amount', 'amount'),
+    ('Payment Method', 'payment_method'),
+    ('Reference Code', 'reference'),
+    ('Guests / Pax', 'pax'),
+]
+
+LEGACY_BILL_ALIASES = {
+    'customer name': 'customer_name', 'customer': 'customer_name',
+    'guest': 'customer_name', 'guest name': 'customer_name',
+    'historical date': 'historical_date', 'date': 'historical_date',
+    'service category': 'category', 'service': 'category',
+    'category': 'category',
+    'amount': 'amount', 'total': 'amount',
+    'payment method': 'payment_method', 'payment': 'payment_method',
+    'reference': 'reference', 'reference code': 'reference',
+    'receipt number': 'reference', 'receipt reference': 'reference',
+    'reference number': 'reference',
+    'm pesa reference': 'reference', 'mpesa reference': 'reference',
+    'm pesa code': 'reference', 'mpesa code': 'reference',
+    'transaction code': 'reference',
+    'm pesa account': 'reference', 'mpesa account': 'reference',
+    'account number': 'reference', 'account': 'reference',
+    'guests pax': 'pax', 'guests': 'pax', 'pax': 'pax',
+    'quantity': 'pax',
+}
+
+def legacy_import_text(value):
+    return '' if value is None else str(value).strip()
+
+def legacy_import_header(value):
+    return re.sub(r'[^a-z0-9]+', ' ', legacy_import_text(value).lower()).strip()
+
+def build_legacy_bill_template():
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = 'Legacy Bills'
+    header_fill = PatternFill('solid', fgColor='123D2E')
+    header_font = Font(color='FFFFFF', bold=True)
+    for column, (label, _) in enumerate(LEGACY_BILL_HEADERS, start=1):
+        cell = sheet.cell(row=1, column=column, value=label)
+        cell.fill = header_fill
+        cell.font = header_font
+        sheet.column_dimensions[cell.column_letter].width = max(18, len(label) + 3)
+    sheet.freeze_panes = 'A2'
+
+    instructions = workbook.create_sheet('Instructions')
+    instructions.append(['Field', 'Required', 'Notes'])
+    notes = {
+        'Customer Name': ('Yes', 'Name of the guest or customer.'),
+        'Historical Date': ('Yes', 'Use YYYY-MM-DD. The bill is recorded under this date.'),
+        'Service / Category': ('Yes', 'Service or category name. Matching service pricing accounts are used.'),
+        'Amount': ('Yes', 'Paid amount, for example 1500.00.'),
+        'Payment Method': ('No', 'Cash, M-Pesa, M-Pesa Paybill, Bank Transfer, or Cheque. Defaults to Cash.'),
+        'Reference Code': ('No', 'M-Pesa transaction code or receipt reference. Defaults to LEGACY.'),
+        'Guests / Pax': ('No', 'Whole number. Defaults to 1.'),
+    }
+    for label, _ in LEGACY_BILL_HEADERS:
+        required, note = notes[label]
+        instructions.append([label, required, note])
+    instructions.column_dimensions['A'].width = 24
+    instructions.column_dimensions['B'].width = 12
+    instructions.column_dimensions['C'].width = 85
+    instructions.append([])
+    instructions.append(['Payment methods', '', 'Cash, M-Pesa, M-Pesa Paybill, Bank Transfer, Cheque'])
+    instructions.append(['Note', '', 'Every imported row is marked Paid. Bill IDs are generated by the system.'])
+
+    example = workbook.create_sheet('Example')
+    example.append([label for label, _ in LEGACY_BILL_HEADERS])
+    example.append([
+        'Legacy Guest', '2024-06-15', 'Temporary Guest Fee', 1500.00,
+        'M-Pesa', 'QK47ABCD12', 1
+    ])
+    for column, (label, _) in enumerate(LEGACY_BILL_HEADERS, start=1):
+        example.column_dimensions[example.cell(row=1, column=column).column_letter].width = max(18, len(label) + 3)
+    output = io.BytesIO()
+    workbook.save(output)
+    output.seek(0)
+    return output.getvalue()
+
+def parse_legacy_bill_date(value):
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if hasattr(value, 'isoformat') and not isinstance(value, str):
+        return value.isoformat()
+    raw = legacy_import_text(value)
+    return raw if is_valid_iso_date(raw) else ''
+
+def parse_legacy_payment_method(value):
+    raw = legacy_import_text(value).lower().replace('-', ' ')
+    if not raw:
+        return 'Cash'
+    if raw in {'cash'}:
+        return 'Cash'
+    if raw in {'m pesa', 'mpesa'}:
+        return 'M-Pesa'
+    if raw in {'m pesa paybill', 'mpesa paybill', 'paybill'}:
+        return 'M-Pesa Paybill'
+    if raw in {'bank', 'bank transfer'}:
+        return 'Bank Transfer'
+    if raw in {'cheque', 'check'}:
+        return 'Cheque'
+    return ''
+
+def parse_legacy_bill_workbook(workbook):
+    sheet = workbook['Legacy Bills'] if 'Legacy Bills' in workbook.sheetnames else workbook.active
+    rows = list(sheet.iter_rows(values_only=True))
+    if not rows:
+        raise ValueError('The legacy bill sheet is empty.')
+    header_index = {}
+    for index, value in enumerate(rows[0]):
+        key = LEGACY_BILL_ALIASES.get(legacy_import_header(value))
+        if key and key not in header_index:
+            header_index[key] = index
+    missing = [
+        label for label, key in LEGACY_BILL_HEADERS[:4]
+        if key not in header_index
+    ]
+    if missing:
+        raise ValueError(
+            'The template is missing required columns: ' + ', '.join(missing)
+        )
+    parsed_rows = []
+    for row_number, row in enumerate(rows[1:], start=2):
+        if not any(legacy_import_text(value) for value in row):
+            continue
+        if len(parsed_rows) >= 500:
+            raise ValueError('The import is limited to 500 bill rows.')
+
+        def value(key):
+            index = header_index.get(key)
+            return row[index] if index is not None and index < len(row) else None
+
+        errors = []
+        customer_name = legacy_import_text(value('customer_name'))
+        historical_date = parse_legacy_bill_date(value('historical_date'))
+        category = legacy_import_text(value('category'))
+        amount_raw = legacy_import_text(value('amount'))
+        payment_method = parse_legacy_payment_method(value('payment_method'))
+        reference = legacy_import_text(value('reference')).upper() or 'LEGACY'
+        raw_pax = legacy_import_text(value('pax'))
+        if not customer_name or len(customer_name) > 120:
+            errors.append('Customer name is required and must be 120 characters or fewer.')
+        if not historical_date:
+            errors.append('Historical date must be a valid YYYY-MM-DD date.')
+        if not category or len(category) > 100:
+            errors.append('Service or category is required and must be 100 characters or fewer.')
+        try:
+            amount = Decimal(amount_raw).quantize(
+                Decimal('0.01'), rounding=ROUND_HALF_UP
+            )
+        except InvalidOperation:
+            amount = None
+        if amount is None or not amount.is_finite() or amount <= 0 or amount > Decimal('999999999.99'):
+            errors.append('Amount must be between 0.01 and 999,999,999.99.')
+        if not payment_method:
+            errors.append('Payment method must be Cash, M-Pesa, M-Pesa Paybill, Bank Transfer, or Cheque.')
+        if len(reference) > 50:
+            errors.append('Reference must be 50 characters or fewer.')
+        try:
+            pax = int(Decimal(raw_pax)) if raw_pax else 1
+        except (InvalidOperation, ValueError):
+            pax = 0
+        if pax < 1 or pax > 100000:
+            errors.append('Guests / pax must be a whole number between 1 and 100000.')
+        if not errors:
+            existing = Transaction.query.filter(
+                Transaction.is_legacy.is_(True),
+                db.func.lower(Transaction.customer_name) == customer_name.lower(),
+                Transaction.date.like(f'{historical_date}%'),
+                Transaction.amount == f'{amount:.2f}',
+                Transaction.reference == reference
+            ).first()
+            if existing:
+                errors.append(
+                    f'Possible duplicate of existing legacy bill {existing.id}.'
+                )
+        parsed_rows.append({
+            'row': row_number,
+            'customer_name': customer_name,
+            'historical_date': historical_date,
+            'category': category,
+            'amount': str(amount) if amount is not None else '',
+            'payment_method': payment_method,
+            'reference': reference,
+            'pax': pax,
+            'errors': errors
+        })
+    return parsed_rows
+
+@app.route('/admin/legacy-bills/template')
+def download_legacy_bill_template():
     if 'user' not in session or session.get('role') != 'admin':
-        flash("Administrator access required to import legacy bills.", "error")
-        return redirect(url_for('index'))
-
-    customer_name = request.form.get('customer_name', '').strip()
-    category = request.form.get('category', '').strip()
-    historical_date = request.form.get('historical_date', '').strip()
-    raw_amount = request.form.get('amount', '').strip()
-    payment_method = request.form.get('payment_method', 'Cash').strip()
-    reference = request.form.get('reference', 'LEGACY').strip().upper()
-
-    if not customer_name or len(customer_name) > 120 or not category or not is_valid_iso_date(historical_date):
-        flash("Enter a valid customer name, category, and historical date (YYYY-MM-DD).", "error")
-        return redirect(url_for('analytics'))
-
-    try:
-        amount = Decimal(raw_amount).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-    except InvalidOperation:
-        flash("Enter a valid legacy bill amount.", "error")
-        return redirect(url_for('analytics'))
-
-    if not amount.is_finite() or amount <= 0 or amount > Decimal('999999999.99'):
-        flash("Legacy amount must be between 0.01 and 999,999,999.99.", "error")
-        return redirect(url_for('analytics'))
-
-    new_id = generate_prefixed_id('SERVICE_BILL', category)
-
-    # Store with the historical date prefix (e.g., "2023-09-15 00:00") so analytics bucket it correctly
-    legacy_tx = Transaction(
-        id=new_id,
-        date=f"{historical_date} 00:00",
-        customer_name=f"{customer_name} (Legacy)",
-        category=category,
-        pax=1,
-        amount=f"{amount:.2f}",
-        status='Paid',  # Pre-settled historically
-        payment_method=payment_method,
-        reference=reference,
-        created_by=session.get('user'),
-        confirmed_by=session.get('user')
+        return redirect(url_for('login'))
+    return Response(
+        build_legacy_bill_template(),
+        mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        headers={
+            'Content-Disposition':
+            'attachment;filename=thika_gymkhana_legacy_bills_template.xlsx'
+        }
     )
 
-    db.session.add(legacy_tx)
-    db.session.commit()
-    flash(f"Legacy bill {new_id} imported for {historical_date}.", "success")
-    return redirect(url_for('analytics', date=historical_date))
+@app.route('/admin/legacy-bills/import', methods=['POST'])
+def import_legacy_bills_bulk():
+    if 'user' not in session or session.get('role') != 'admin':
+        return {'error': 'Administrator access required.'}, 403
+    uploaded = request.files.get('file')
+    if not uploaded or not uploaded.filename.lower().endswith('.xlsx'):
+        return {'error': 'Upload an .xlsx file from the downloaded template.'}, 400
+    data = uploaded.read()
+    if len(data) > 5 * 1024 * 1024:
+        return {'error': 'The file is larger than 5 MB.'}, 400
+    try:
+        workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        rows = parse_legacy_bill_workbook(workbook)
+    except Exception as exc:
+        return {'error': str(exc)}, 400
+
+    imported = 0
+    errors = []
+    try:
+        for row in rows:
+            if row['errors']:
+                errors.append({
+                    'row': row['row'],
+                    'message': ' '.join(row['errors'])
+                })
+                continue
+            amount = Decimal(row['amount'])
+            pax = row['pax']
+            service = db.session.get(Service, row['category'])
+            account_number = (
+                service.account_number if service and service.account_number else None
+            )
+            new_id = generate_prefixed_id('SERVICE_BILL', row['category'])
+            transaction = Transaction(
+                id=new_id,
+                date=f"{row['historical_date']} 00:00",
+                customer_name=row['customer_name'],
+                category=row['category'],
+                pax=pax,
+                guest_pax=pax,
+                amount=f'{amount:.2f}',
+                status='Paid',
+                payment_method=row['payment_method'],
+                reference=row['reference'],
+                account_number=account_number,
+                created_by=session.get('user'),
+                confirmed_by=session.get('user'),
+                is_legacy=True
+            )
+            unit_price = (amount / pax).quantize(
+                Decimal('0.01'), rounding=ROUND_HALF_UP
+            )
+            transaction.lines.append(TransactionLine(
+                line_no=1,
+                service_name=row['category'],
+                account_number=account_number,
+                quantity=pax,
+                unit_price=unit_price,
+                amount=amount
+            ))
+            db.session.add(transaction)
+            db.session.flush()
+            imported += 1
+        db.session.commit()
+    except SQLAlchemyError:
+        db.session.rollback()
+        return {'error': 'The legacy bills could not be saved. No rows were imported.'}, 500
+    return {
+        'imported': imported,
+        'skipped': len(errors),
+        'errors': errors
+    }
 
 # --- INVENTORY ROUTES ---
 @app.route('/inventory', methods=['GET'])
@@ -2492,6 +3041,13 @@ def api_bootstrap():
             'date': transaction.date,
             'customer_name': transaction.customer_name,
             'category': transaction.category,
+            'guest_pax': transaction.guest_pax,
+            'service_summary': (
+                ', '.join(
+                    f"{line.service_name} x{line.quantity}"
+                    for line in transaction.lines
+                ) if transaction.lines else transaction.category
+            ),
             'pax': transaction.pax,
             'amount': transaction.amount,
             'status': transaction.status,
@@ -2577,6 +3133,10 @@ def api_inventory():
             'current_stock': float(item.current_stock),
             'reorder_level': float(item.reorder_level),
             'unit_cost': str(cost) if cost is not None else None,
+            'billing_price': (
+                str(item.billing_price)
+                if item.billing_price is not None else None
+            ),
             'stock_value': str(value) if value is not None else None,
             'is_consumable': item.is_consumable,
             'is_active': item.is_active,
@@ -2835,6 +3395,522 @@ def api_inventory():
         } for tracking in recovery_cases]
     }
 
+STORE_IMPORT_HEADERS = [
+    ('Item Name', 'name', True),
+    ('Category', 'category', True),
+    ('Subcategory', 'subcategory', False),
+    ('Unit of Measure', 'unit_of_measure', False),
+    ('Purchase Unit', 'purchase_unit', False),
+    ('Units per Purchase Unit', 'units_per_purchase_unit', False),
+    ('Opening Stock', 'current_stock', False),
+    ('Reorder Level', 'reorder_level', False),
+    ('Unit Cost', 'unit_cost', False),
+    ('Billing Price', 'billing_price', False),
+    ('Item Type', 'is_consumable', False),
+    ('Preferred Supplier', 'supplier', False),
+    ('Store Location', 'location', False),
+    ('Department', 'department', False),
+    ('Active', 'is_active', False),
+]
+
+STORE_IMPORT_ALIASES = {
+    'item name': 'name', 'name': 'name', 'item': 'name',
+    'category': 'category',
+    'subcategory': 'subcategory', 'sub category': 'subcategory',
+    'unit of measure': 'unit_of_measure', 'unit': 'unit_of_measure',
+    'purchase unit': 'purchase_unit',
+    'units per purchase unit': 'units_per_purchase_unit',
+    'conversion factor': 'units_per_purchase_unit',
+    'opening stock': 'current_stock', 'opening quantity': 'current_stock',
+    'stock': 'current_stock', 'quantity': 'current_stock',
+    'reorder level': 'reorder_level',
+    'unit cost': 'unit_cost', 'cost': 'unit_cost',
+    'billing price': 'billing_price', 'guest billing price': 'billing_price',
+    'item type': 'is_consumable', 'type': 'is_consumable',
+    'preferred supplier': 'supplier', 'supplier': 'supplier',
+    'store location': 'location', 'location': 'location',
+    'department': 'department',
+    'active': 'is_active', 'status': 'is_active',
+}
+
+STORE_IMPORT_FIELD_LABELS = {
+    'name': 'Item name', 'category': 'Category',
+    'subcategory': 'Subcategory', 'unit_of_measure': 'Unit of measure',
+    'purchase_unit': 'Purchase unit',
+    'units_per_purchase_unit': 'Units per purchase unit',
+    'current_stock': 'Opening stock', 'reorder_level': 'Reorder level',
+    'unit_cost': 'Unit cost', 'billing_price': 'Billing price',
+    'is_consumable': 'Item type', 'supplier_id': 'Preferred supplier',
+    'location_id': 'Store location', 'department_id': 'Department',
+    'is_active': 'Active'
+}
+
+def store_import_text(value):
+    return '' if value is None else str(value).strip()
+
+def store_import_header(value):
+    return re.sub(r'[^a-z0-9]+', ' ', store_import_text(value).lower()).strip()
+
+def store_import_decimal(value, label, errors, default=None, allow_zero=True):
+    raw = store_import_text(value)
+    if not raw:
+        return default
+    try:
+        number = Decimal(raw).quantize(
+            Decimal('0.001' if label in {'Opening stock', 'Reorder level', 'Units per purchase unit'} else '0.01'),
+            rounding=ROUND_HALF_UP
+        )
+    except InvalidOperation:
+        errors.append(f"{label} must be a number.")
+        return default
+    if not number.is_finite() or number < 0 or (not allow_zero and number == 0):
+        errors.append(f"{label} must be a valid positive number.")
+        return default
+    return number
+
+def store_import_int(value, label, errors, default=None):
+    raw = store_import_text(value)
+    if not raw:
+        return default
+    try:
+        number = int(Decimal(raw))
+    except (InvalidOperation, ValueError):
+        errors.append(f"{label} must be a whole number.")
+        return default
+    if number < 0:
+        errors.append(f"{label} cannot be negative.")
+        return default
+    return number
+
+def store_import_bool(value, label, errors, default=True, true_values=None, false_values=None):
+    raw = store_import_text(value)
+    if not raw:
+        return default
+    normalized = raw.lower()
+    if normalized in (true_values or {'yes', 'true', '1', 'y'}):
+        return True
+    if normalized in (false_values or {'no', 'false', '0', 'n'}):
+        return False
+    errors.append(f"{label} must be Yes or No.")
+    return default
+
+def store_import_lookup(model, name, label, errors):
+    raw = store_import_text(name)
+    if not raw:
+        return None
+    record = model.query.filter(
+        db.func.lower(model.name) == raw.lower()
+    ).first()
+    if not record:
+        errors.append(f"{label} '{raw}' was not found.")
+    return record
+
+def build_store_import_template():
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = 'Items'
+    header_fill = PatternFill('solid', fgColor='123D2E')
+    header_font = Font(color='FFFFFF', bold=True)
+    for column, (label, _, _) in enumerate(STORE_IMPORT_HEADERS, start=1):
+        cell = sheet.cell(row=1, column=column, value=label)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(vertical='center')
+        sheet.column_dimensions[cell.column_letter].width = max(16, len(label) + 3)
+    sheet.freeze_panes = 'A2'
+
+    instructions = workbook.create_sheet('Instructions')
+    instructions.append(['Field', 'Required', 'Notes'])
+    notes = {
+        'Item Name': ('Yes', 'Must be unique. Existing names are matched for reconciliation.'),
+        'Category': ('Yes', 'Use one of the categories listed below.'),
+        'Subcategory': ('No', 'Must belong to the chosen category when the category is known.'),
+        'Unit of Measure': ('No', 'Defaults to Units.'),
+        'Purchase Unit': ('No', 'Defaults to the unit of measure.'),
+        'Units per Purchase Unit': ('No', 'Defaults to 1.'),
+        'Opening Stock': ('No', 'Used only when creating a new item.'),
+        'Reorder Level': ('No', 'Defaults to 10.'),
+        'Unit Cost': ('No', 'Optional. Used for stock value and weighted cost when available.'),
+        'Billing Price': ('No', 'Price used on guest bills.'),
+        'Item Type': ('No', 'Consumable or Durable asset. Defaults to Consumable.'),
+        'Preferred Supplier': ('No', 'Must match an existing supplier name.'),
+        'Store Location': ('No', 'Must match an existing store location name.'),
+        'Department': ('No', 'Must match an existing department name.'),
+        'Active': ('No', 'Yes or No. Defaults to Yes.'),
+    }
+    for label, _, _ in STORE_IMPORT_HEADERS:
+        required, note = notes[label]
+        instructions.append([label, required, note])
+    instructions.column_dimensions['A'].width = 30
+    instructions.column_dimensions['B'].width = 12
+    instructions.column_dimensions['C'].width = 80
+    instructions.append([])
+    instructions.append(['Allowed categories', '', ', '.join(INVENTORY_CATEGORIES)])
+    for category, subcategories in INVENTORY_CATEGORIES.items():
+        instructions.append([category, '', ', '.join(subcategories)])
+
+    example = workbook.create_sheet('Example')
+    example.append([label for label, _, _ in STORE_IMPORT_HEADERS])
+    example.append([
+        'Spoons', 'Events & Banqueting', 'Tableware', 'Pieces', 'Box', 12,
+        50, 10, 20.00, 50.00, 'Durable asset', '', 'Main Store', '', 'Yes'
+    ])
+    for column, (label, _, _) in enumerate(STORE_IMPORT_HEADERS, start=1):
+        example.column_dimensions[example.cell(row=1, column=column).column_letter].width = max(16, len(label) + 3)
+    output = io.BytesIO()
+    workbook.save(output)
+    output.seek(0)
+    return output.getvalue()
+
+def parse_store_import_workbook(workbook):
+    if 'Items' not in workbook.sheetnames:
+        raise ValueError("The workbook must contain an 'Items' sheet. Use the downloaded template.")
+    sheet = workbook['Items']
+    rows = list(sheet.iter_rows(values_only=True))
+    if not rows:
+        raise ValueError('The Items sheet is empty.')
+    header_index = {}
+    for index, value in enumerate(rows[0]):
+        key = STORE_IMPORT_ALIASES.get(store_import_header(value))
+        if key and key not in header_index:
+            header_index[key] = index
+    missing = [
+        label for label, key, required in STORE_IMPORT_HEADERS
+        if required and key not in header_index
+    ]
+    if missing:
+        raise ValueError(
+            'The template is missing required columns: ' + ', '.join(missing)
+        )
+
+    parsed_rows = []
+    seen_names = set()
+    for row_number, row in enumerate(rows[1:], start=2):
+        if not any(store_import_text(value) for value in row):
+            continue
+        if len(parsed_rows) >= 500:
+            raise ValueError('The import is limited to 500 item rows.')
+
+        def value(key):
+            index = header_index.get(key)
+            return row[index] if index is not None and index < len(row) else None
+
+        def provided(key):
+            return bool(store_import_text(value(key)))
+
+        errors = []
+        name = store_import_text(value('name'))
+        category = store_import_text(value('category'))
+        subcategory = store_import_text(value('subcategory')) or 'Other'
+        unit_of_measure = store_import_text(value('unit_of_measure')) or 'Units'
+        purchase_unit = store_import_text(value('purchase_unit')) or unit_of_measure
+        if not name:
+            errors.append('Item name is required.')
+        elif name.lower() in seen_names:
+            errors.append('This item name appears more than once in the file.')
+        seen_names.add(name.lower())
+        if not category:
+            errors.append('Category is required.')
+        elif (
+            category in INVENTORY_CATEGORIES
+            and subcategory not in INVENTORY_CATEGORIES[category]
+        ):
+            errors.append(f"Subcategory '{subcategory}' is not valid for {category}.")
+
+        factor = store_import_decimal(
+            value('units_per_purchase_unit'), 'Units per purchase unit',
+            errors, Decimal('1.000'), allow_zero=False
+        )
+        opening_stock = store_import_decimal(
+            value('current_stock'), 'Opening stock', errors, Decimal('0.000')
+        )
+        reorder_level = store_import_decimal(
+            value('reorder_level'), 'Reorder level', errors, Decimal('10.000')
+        )
+        unit_cost = store_import_decimal(value('unit_cost'), 'Unit cost', errors)
+        billing_price = store_import_decimal(value('billing_price'), 'Billing price', errors)
+        type_raw = store_import_text(value('is_consumable')).lower()
+        if type_raw in ('', 'consumable', 'consumable item'):
+            is_consumable = True
+        elif type_raw in ('durable', 'durable asset', 'asset', 'durable item'):
+            is_consumable = False
+        else:
+            errors.append("Item type must be 'Consumable' or 'Durable asset'.")
+            is_consumable = True
+        is_active = store_import_bool(value('is_active'), 'Active', errors)
+        supplier = store_import_lookup(Supplier, value('supplier'), 'Supplier', errors)
+        location = store_import_lookup(InventoryLocation, value('location'), 'Store location', errors)
+        department = store_import_lookup(Department, value('department'), 'Department', errors)
+
+        existing = None
+        if name:
+            existing = InventoryItem.query.filter(
+                db.func.lower(InventoryItem.name) == name.lower()
+            ).first()
+        provided_fields = {
+            key for key in header_index
+            if provided(key)
+        }
+        if 'supplier' in provided_fields:
+            provided_fields.add('supplier_id')
+        if 'location' in provided_fields:
+            provided_fields.add('location_id')
+        if 'department' in provided_fields:
+            provided_fields.add('department_id')
+        values = {
+            'name': name,
+            'category': category,
+            'subcategory': subcategory,
+            'unit_of_measure': unit_of_measure,
+            'purchase_unit': purchase_unit,
+            'units_per_purchase_unit': str(factor),
+            'current_stock': str(opening_stock),
+            'reorder_level': str(reorder_level),
+            'unit_cost': str(unit_cost) if unit_cost is not None else None,
+            'billing_price': str(billing_price) if billing_price is not None else None,
+            'is_consumable': is_consumable,
+            'is_active': is_active,
+            'supplier_id': supplier.id if supplier else None,
+            'location_id': location.id if location else None,
+            'department_id': department.id if department else None
+        }
+        differences = []
+        if existing and not errors:
+            comparisons = [
+                ('category', 'Category', existing.category, category),
+                ('subcategory', 'Subcategory', existing.subcategory, subcategory),
+                ('unit_of_measure', 'Unit of measure', existing.unit_of_measure, unit_of_measure),
+                ('purchase_unit', 'Purchase unit', existing.purchase_unit, purchase_unit),
+                ('units_per_purchase_unit', 'Units per purchase unit', str(existing.units_per_purchase_unit), str(factor)),
+                ('current_stock', 'Opening stock', str(existing.current_stock), str(opening_stock)),
+                ('reorder_level', 'Reorder level', str(existing.reorder_level), str(reorder_level)),
+                ('unit_cost', 'Unit cost', str(existing.unit_cost) if existing.unit_cost is not None else '', str(unit_cost) if unit_cost is not None else ''),
+                ('billing_price', 'Billing price', str(existing.billing_price) if existing.billing_price is not None else '', str(billing_price) if billing_price is not None else ''),
+                ('is_consumable', 'Item type', 'Consumable' if existing.is_consumable else 'Durable asset', 'Consumable' if is_consumable else 'Durable asset'),
+                ('supplier_id', 'Preferred supplier', existing.preferred_supplier.name if existing.preferred_supplier else '', supplier.name if supplier else ''),
+                ('location_id', 'Store location', existing.location.name if existing.location else '', location.name if location else ''),
+                ('department_id', 'Department', existing.department.name if existing.department else '', department.name if department else ''),
+                ('is_active', 'Active', 'Yes' if existing.is_active else 'No', 'Yes' if is_active else 'No'),
+            ]
+            for key, label, current, incoming in comparisons:
+                if key not in provided_fields:
+                    continue
+                if str(current or '').strip() != str(incoming or '').strip():
+                    differences.append({'field': label, 'current': current or '—', 'incoming': incoming or '—'})
+
+        status = 'error' if errors else ('existing' if existing else 'new')
+        action = 'skip' if status == 'error' or existing else 'create'
+        parsed_rows.append({
+            'row': row_number,
+            'name': name,
+            'category': category,
+            'type': 'Consumable' if is_consumable else 'Durable asset',
+            'stock': str(opening_stock),
+            'status': status,
+            'action': action,
+            'errors': errors,
+            'differences': differences,
+            'existing_id': existing.id if existing else None,
+            'provided': sorted(provided_fields),
+            'values': values
+        })
+    return parsed_rows
+
+@app.route('/inventory/import')
+def inventory_import_panel():
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+    if os.path.isfile(os.path.join(app.static_folder, 'react', 'assets', 'index.js')):
+        return render_template('react_app.html')
+    return redirect(url_for('inventory_dashboard'))
+
+@app.route('/inventory/import/template')
+def download_store_import_template():
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+    payload = build_store_import_template()
+    return Response(
+        payload,
+        mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        headers={
+            'Content-Disposition':
+            'attachment;filename=thika_gymkhana_store_item_template.xlsx'
+        }
+    )
+
+@app.route('/inventory/import/preview', methods=['POST'])
+def preview_store_import():
+    if 'user' not in session or session.get('role') != 'admin':
+        return {'error': 'Administrator access required.'}, 403
+    uploaded = request.files.get('file')
+    if not uploaded or not uploaded.filename.lower().endswith('.xlsx'):
+        return {'error': 'Upload an .xlsx file from the downloaded template.'}, 400
+    data = uploaded.read()
+    if len(data) > 5 * 1024 * 1024:
+        return {'error': 'The file is larger than 5 MB.'}, 400
+    try:
+        workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        rows = parse_store_import_workbook(workbook)
+    except Exception as exc:
+        return {'error': str(exc)}, 400
+    token = 'IMP' + secrets.token_hex(8).upper()
+    batch = InventoryImportBatch(
+        id=token,
+        created_by=session.get('user'),
+        payload=json.dumps(rows, default=str)
+    )
+    db.session.add(batch)
+    db.session.commit()
+    summary = {
+        'new': sum(1 for row in rows if row['status'] == 'new'),
+        'existing': sum(1 for row in rows if row['status'] == 'existing'),
+        'errors': sum(1 for row in rows if row['status'] == 'error')
+    }
+    preview_rows = [{key: row[key] for key in (
+        'row', 'name', 'category', 'type', 'stock', 'status', 'action',
+        'errors', 'differences', 'existing_id'
+    )} for row in rows]
+    return {'token': token, 'rows': preview_rows, 'summary': summary}
+
+@app.route('/inventory/import/apply', methods=['POST'])
+def apply_store_import():
+    if 'user' not in session or session.get('role') != 'admin':
+        return {'error': 'Administrator access required.'}, 403
+    payload = request.get_json(silent=True) or {}
+    token = payload.get('token', '')
+    actions = payload.get('actions') or {}
+    batch = db.session.get(InventoryImportBatch, token)
+    if not batch:
+        return {'error': 'The import preview has expired. Upload the file again.'}, 400
+    rows = json.loads(batch.payload)
+    created = 0
+    updated = 0
+    skipped = 0
+    errors = []
+    try:
+        for row in rows:
+            action = actions.get(str(row['row']), row['action'])
+            if row['status'] == 'error' or action not in {'create', 'update', 'skip'}:
+                skipped += 1
+                continue
+            if action == 'skip':
+                skipped += 1
+                continue
+            values = row['values']
+            provided = set(row.get('provided') or [])
+            existing = (
+                db.session.get(InventoryItem, row['existing_id'])
+                if row.get('existing_id') else None
+            )
+            name = values['name']
+            duplicate = InventoryItem.query.filter(
+                db.func.lower(InventoryItem.name) == name.lower()
+            ).first()
+            if action == 'create' and duplicate:
+                errors.append({
+                    'row': row['row'], 'name': name,
+                    'message': 'An item with this name already exists.'
+                })
+                skipped += 1
+                continue
+            if action == 'update' and not existing:
+                errors.append({
+                    'row': row['row'], 'name': name,
+                    'message': 'The existing item could not be found.'
+                })
+                skipped += 1
+                continue
+            try:
+                factor = Decimal(values['units_per_purchase_unit'])
+                stock = Decimal(values['current_stock'])
+                reorder = Decimal(values['reorder_level'])
+                unit_cost = (
+                    Decimal(values['unit_cost'])
+                    if values.get('unit_cost') else None
+                )
+                billing_price = (
+                    Decimal(values['billing_price'])
+                    if values.get('billing_price') else None
+                )
+            except (InvalidOperation, TypeError):
+                errors.append({
+                    'row': row['row'], 'name': name,
+                    'message': 'One or more numeric values are invalid.'
+                })
+                skipped += 1
+                continue
+            if action == 'update':
+                becoming_consumable = (
+                    'is_consumable' in provided
+                    and values['is_consumable'] is True
+                    and existing.is_consumable is False
+                )
+                if becoming_consumable and (
+                    AssetTracking.query.filter_by(item_id=existing.id).first()
+                    or FixedAsset.query.filter_by(inventory_item_id=existing.id).first()
+                ):
+                    errors.append({
+                        'row': row['row'], 'name': name,
+                        'message': 'Cannot change this durable item to consumable because it has custody or fixed-asset history.'
+                    })
+                    skipped += 1
+                    continue
+                field_map = {
+                    'name': name,
+                    'category': values['category'],
+                    'subcategory': values['subcategory'],
+                    'unit_of_measure': values['unit_of_measure'],
+                    'purchase_unit': values['purchase_unit'],
+                    'units_per_purchase_unit': factor,
+                    'reorder_level': reorder,
+                    'unit_cost': unit_cost,
+                    'billing_price': billing_price,
+                    'is_consumable': values['is_consumable'],
+                    'is_active': values['is_active'],
+                    'preferred_supplier_id': values.get('supplier_id'),
+                    'location_id': values.get('location_id'),
+                    'department_id': values.get('department_id')
+                }
+                for field, field_value in field_map.items():
+                    if field == 'name' or field in provided:
+                        setattr(existing, field, field_value)
+                updated += 1
+            else:
+                new_item = InventoryItem(
+                    name=name,
+                    category=values['category'],
+                    subcategory=values['subcategory'],
+                    unit_of_measure=values['unit_of_measure'],
+                    purchase_unit=values['purchase_unit'],
+                    units_per_purchase_unit=factor,
+                    current_stock=stock,
+                    reorder_level=reorder,
+                    unit_cost=unit_cost,
+                    billing_price=billing_price,
+                    is_consumable=values['is_consumable'],
+                    is_active=values['is_active'],
+                    preferred_supplier_id=values.get('supplier_id'),
+                    location_id=values.get('location_id'),
+                    department_id=values.get('department_id')
+                )
+                db.session.add(new_item)
+                db.session.flush()
+                if stock > 0:
+                    record_stock_movement(
+                        new_item, 'IN', stock, 'Excel import',
+                        unit_cost=unit_cost, balance_after=stock
+                    )
+                created += 1
+        db.session.delete(batch)
+        db.session.commit()
+    except SQLAlchemyError:
+        db.session.rollback()
+        return {'error': 'The import could not be saved. No changes were applied.'}, 500
+    return {
+        'created': created, 'updated': updated, 'skipped': skipped,
+        'errors': errors
+    }
+
 @app.route('/export_inventory_csv')
 def export_inventory_csv():
     if 'user' not in session:
@@ -2843,13 +3919,11 @@ def export_inventory_csv():
     writer = csv.writer(output)
     writer.writerow([
         'Item ID', 'Item', 'Category', 'Subcategory', 'Type', 'Unit',
-        'On Hand', 'Reorder Level', 'Unit Cost', 'Stock Value', 'Department'
+        'On Hand', 'Reorder Level', 'Unit Cost', 'Billing Price',
+        'Stock Value', 'Department', 'Location', 'Status'
     ])
-    total_value = Decimal('0.00')
     for item in InventoryItem.query.order_by(InventoryItem.name.asc()).all():
         stock_value = inventory_item_value(item)
-        if stock_value is not None:
-            total_value += stock_value
         writer.writerow([
             spreadsheet_safe_cell(cell)
             for cell in (
@@ -2862,18 +3936,19 @@ def export_inventory_csv():
                 item.current_stock,
                 item.reorder_level,
                 f"{Decimal(item.unit_cost):.2f}" if item.unit_cost is not None else '',
+                f"{Decimal(item.billing_price):.2f}" if item.billing_price is not None else '',
                 f"{stock_value:.2f}" if stock_value is not None else '',
-                item.department.name if item.department else ''
+                item.department.name if item.department else '',
+                item.location.name if item.location else '',
+                'Active' if item.is_active else 'Inactive'
             )
         ])
-    writer.writerow([])
-    writer.writerow(['', '', '', '', '', '', '', '', 'Total', f"{total_value:.2f}", ''])
     return Response(
         output.getvalue(),
         mimetype='text/csv',
         headers={
             'Content-Disposition':
-            'attachment;filename=thika_gymkhana_inventory_valuation.csv'
+            'attachment;filename=thika_gymkhana_store_items.csv'
         }
     )
 
@@ -2981,10 +4056,118 @@ def export_depreciation_csv():
         }
     )
 
+def transaction_service_lines(transaction):
+    if transaction.lines:
+        return [
+            (
+                line.service_name,
+                int(line.quantity),
+                Decimal(str(line.amount))
+            )
+            for line in transaction.lines
+        ]
+    return [(
+        transaction.category,
+        transaction.pax,
+        Decimal(str(transaction.amount))
+    )]
+
 @app.route('/api/portal/<section>', methods=['GET'])
 def api_portal(section):
     if 'user' not in session:
         return {'error': 'Authentication required.'}, 401
+
+    if section == 'bills':
+        search = request.args.get('q', '').strip()
+        status_filter = request.args.get('status', '').strip()
+        date_filter = request.args.get('date', '').strip()
+        try:
+            page = max(1, int(request.args.get('page', '1')))
+        except (TypeError, ValueError):
+            page = 1
+        per_page = 25
+        query = Transaction.query
+        if search:
+            like = f'%{search.lower()}%'
+            query = query.filter(or_(
+                db.func.lower(Transaction.id).like(like),
+                db.func.lower(Transaction.customer_name).like(like),
+                db.func.lower(Transaction.category).like(like),
+                db.func.lower(Transaction.reference).like(like),
+                Transaction.date.like(like),
+                Transaction.amount.like(like)
+            ))
+        if status_filter in {'Paid', 'Pending', 'Void'}:
+            query = query.filter(Transaction.status == status_filter)
+        if date_filter and is_valid_iso_date(date_filter):
+            query = query.filter(Transaction.date.like(f'{date_filter}%'))
+        total = query.count()
+        pages = max(1, (total + per_page - 1) // per_page)
+        page = min(page, pages)
+        bills = query.order_by(
+            Transaction.date.desc(), Transaction.id.desc()
+        ).offset((page - 1) * per_page).limit(per_page).all()
+        return {
+            'query': search,
+            'status': status_filter,
+            'date': date_filter,
+            'page': page,
+            'pages': pages,
+            'total': total,
+            'bills': [{
+                'id': bill.id,
+                'date': bill.date,
+                'customer_name': bill.customer_name,
+                'category': bill.category,
+                'service_summary': ', '.join(
+                    f"{line.service_name} x{line.quantity}"
+                    for line in bill.lines
+                ) if bill.lines else bill.category,
+                'amount': bill.amount,
+                'status': bill.status,
+                'payment_method': display_payment_method(
+                    bill.payment_method
+                ),
+                'reference': bill.reference,
+                'guest_pax': bill.guest_pax or 1,
+                'pax': bill.pax
+            } for bill in bills]
+        }
+
+    if section == 'legacy-bills':
+        if session.get('role') != 'admin':
+            return {'error': 'Administrator access required.'}, 403
+        search = request.args.get('q', '').strip().lower()
+        query = Transaction.query.filter(Transaction.is_legacy.is_(True))
+        if search:
+            like = f'%{search}%'
+            query = query.filter(or_(
+                db.func.lower(Transaction.id).like(like),
+                db.func.lower(Transaction.customer_name).like(like),
+                db.func.lower(Transaction.category).like(like),
+                db.func.lower(Transaction.reference).like(like),
+                Transaction.date.like(like)
+            ))
+        total = query.count()
+        bills = query.order_by(
+            Transaction.date.desc(), Transaction.id.desc()
+        ).limit(200).all()
+        return {
+            'total': total,
+            'bills': [{
+                'id': bill.id,
+                'date': bill.date,
+                'customer_name': bill.customer_name,
+                'category': bill.category,
+                'amount': bill.amount,
+                'payment_method': display_payment_method(
+                    bill.payment_method
+                ),
+                'reference': bill.reference,
+                'pax': bill.guest_pax,
+                'created_by': bill.created_by
+            } for bill in bills]
+        }
 
     if section == 'admin':
         if session.get('role') != 'admin':
@@ -2995,10 +4178,12 @@ def api_portal(section):
                 'name': user.name,
                 'role': user.role
             } for user in User.query.order_by(User.username).all()],
+            'mpesa_paybill': get_setting('mpesa_paybill', PAYBILL_NUMBER),
             'services': [{
                 'name': service.name,
                 'price': str(service.price),
-                'account_number': service.account_number
+                'account_number': service.account_number,
+                'charge_per_guest': bool(service.charge_per_guest)
             } for service in Service.query.order_by(Service.name).all()]
         }
 
@@ -3343,18 +4528,22 @@ def api_portal(section):
                     sign = -1
                 else:
                     continue
+                unit_cost = item_unit_cost(movement.item) or Decimal('0.00')
                 entry = by_item.setdefault(movement.item_id, {
                     'name': movement.item.name,
                     'unit_of_measure': movement.item.unit_of_measure,
-                    'quantity': Decimal('0.000')
+                    'quantity': Decimal('0.000'),
+                    'value': Decimal('0.00')
                 })
                 entry['quantity'] += sign * movement.quantity
+                entry['value'] += sign * movement.quantity * unit_cost
             item_rows = [
                 {
                     'id': item_id,
                     'name': data['name'],
                     'unit_of_measure': data['unit_of_measure'],
-                    'quantity': float(data['quantity'])
+                    'quantity': float(data['quantity']),
+                    'value': float(data['value'])
                 }
                 for item_id, data in by_item.items()
                 if data['quantity'] != 0
@@ -3368,9 +4557,58 @@ def api_portal(section):
                     (Decimal(str(row['quantity'])) for row in item_rows),
                     Decimal('0.000')
                 )),
+                'total_value': float(sum(
+                    (Decimal(str(row['value'])) for row in item_rows),
+                    Decimal('0.00')
+                )),
                 'items': item_rows
             })
         return {'locations': rows}
+
+    if section == 'billing':
+        services = Service.query.order_by(Service.name).all()
+        items = InventoryItem.query.filter(
+            InventoryItem.is_active.is_(True),
+            InventoryItem.billing_price.isnot(None),
+            InventoryItem.billing_price > 0
+        ).order_by(InventoryItem.name).all()
+        recent = Transaction.query.order_by(
+            Transaction.date.desc(), Transaction.id.desc()
+        ).limit(12).all()
+        return {
+            'services': [{
+                'name': service.name,
+                'price': str(service.price),
+                'account_number': service.account_number,
+                'charge_per_guest': bool(service.charge_per_guest)
+            } for service in services],
+            'items': [{
+                'id': item.id,
+                'name': item.name,
+                'category': item.category,
+                'unit_of_measure': item.unit_of_measure,
+                'current_stock': float(item.current_stock),
+                'billing_price': str(item.billing_price),
+                'location': item.location.name if item.location else None
+            } for item in items],
+            'transactions': [{
+                'id': transaction.id,
+                'date': transaction.date,
+                'customer_name': transaction.customer_name,
+                'category': transaction.category,
+                'service_summary': ', '.join(
+                    f"{line.service_name} x{line.quantity}"
+                    for line in transaction.lines
+                ) if transaction.lines else transaction.category,
+                'guest_pax': transaction.guest_pax,
+                'amount': transaction.amount,
+                'status': transaction.status,
+                'payment_method': display_payment_method(
+                    transaction.payment_method
+                ),
+                'reference': transaction.reference
+            } for transaction in recent]
+        }
 
     if section == 'reorder-worklist':
         items = InventoryItem.query.filter(
@@ -3707,9 +4945,48 @@ def api_portal(section):
                     )
                 } for item in TransferItem.query.filter_by(transfer_id=transfer.id).all()]
             })
-        return {
-            'transfers': transfers,
-            'inventory_items': [{
+        durable_items = InventoryItem.query.filter_by(
+            is_consumable=False
+        ).order_by(InventoryItem.name).all()
+        durable_ids = [item.id for item in durable_items]
+        location_balances = {}
+        if durable_ids:
+            movement_totals = db.session.query(
+                StockMovement.item_id,
+                StockMovement.location_id,
+                StockMovement.movement_type,
+                db.func.sum(StockMovement.quantity)
+            ).filter(
+                StockMovement.item_id.in_(durable_ids),
+                StockMovement.location_id.isnot(None)
+            ).group_by(
+                StockMovement.item_id,
+                StockMovement.location_id,
+                StockMovement.movement_type
+            ).all()
+            for item_id, location_id, movement_type, quantity in movement_totals:
+                if movement_type in {'IN', 'ADJUSTMENT_IN'}:
+                    sign = 1
+                elif movement_type in {'OUT', 'ADJUSTMENT_OUT'}:
+                    sign = -1
+                else:
+                    continue
+                location_balances.setdefault(item_id, {})
+                key = str(location_id)
+                location_balances[item_id][key] = (
+                    location_balances[item_id].get(key, Decimal('0')) +
+                    sign * quantity
+                )
+        inventory_items = []
+        for item in durable_items:
+            balances = {
+                key: float(value)
+                for key, value in location_balances.get(item.id, {}).items()
+                if value != 0
+            }
+            if not balances and item.location_id and item.current_stock > 0:
+                balances[str(item.location_id)] = float(item.current_stock)
+            inventory_items.append({
                 'id': item.id,
                 'name': item.name,
                 'current_stock': float(item.current_stock),
@@ -3721,14 +4998,22 @@ def api_portal(section):
                     if item_unit_cost(item) is not None else None
                 ),
                 'is_active': item.is_active,
-                'location': item.location.name if item.location else None
-            } for item in InventoryItem.query.filter_by(
-                is_consumable=False
-            ).order_by(InventoryItem.name).all()],
+                'location': item.location.name if item.location else None,
+                'location_balances': balances
+            })
+        return {
+            'transfers': transfers,
+            'inventory_items': inventory_items,
             'departments': [{
                 'id': department.id,
                 'name': department.name
             } for department in Department.query.order_by(Department.name).all()],
+            'locations': [{
+                'id': location.id,
+                'name': location.name,
+                'is_active': location.is_active
+            } for location in InventoryLocation.query.order_by(InventoryLocation.name).all()],
+            'today': datetime.now().date().isoformat(),
             'active_count': sum(transfer['status'] == 'Active' for transfer in transfers),
             'overdue_count': sum(transfer['is_overdue'] for transfer in transfers),
             'discrepancy_count': sum(transfer['status'] == 'Discrepancy' for transfer in transfers)
@@ -3830,111 +5115,147 @@ def api_portal(section):
         )
         if not is_valid_iso_date(selected_date):
             return {'error': 'Date must use YYYY-MM-DD format.'}, 400
-        transactions = Transaction.query.filter(
+        all_transactions = Transaction.query.filter(
             Transaction.date.startswith(selected_date)
         ).order_by(Transaction.date, Transaction.id).all()
-        if section == 'shift-report':
-            transactions = [tx for tx in transactions if tx.status == 'Paid']
+        transactions = (
+            [tx for tx in all_transactions if tx.status == 'Paid']
+            if section == 'shift-report' else all_transactions
+        )
         services = get_services()
-        categories = sorted(set(services) | {tx.category for tx in transactions})
         service_filter = request.args.get('service_search', '').strip()
-        if service_filter:
-            categories = [category for category in categories if category == service_filter]
-        report_transactions = [
-            tx for tx in transactions if tx.category in categories
-        ]
+        category_names = set(services)
+        for transaction in transactions:
+            for service_name, _, _ in transaction_service_lines(transaction):
+                category_names.add(service_name)
+        categories = sorted(
+            category for category in category_names
+            if not service_filter or category == service_filter
+        )
         summary = {}
         for category in categories:
-            matching = [tx for tx in report_transactions if tx.category == category]
-            paid = [tx for tx in matching if tx.status == 'Paid']
-            pending = [tx for tx in matching if tx.status == 'Pending']
+            entries = [
+                (transaction, service_name, quantity, amount)
+                for transaction in transactions
+                for service_name, quantity, amount
+                in transaction_service_lines(transaction)
+                if service_name == category
+            ]
+            matching_ids = {transaction.id for transaction, _, _, _ in entries}
+            paid_entries = [
+                entry for entry in entries if entry[0].status == 'Paid'
+            ]
+            pending_entries = [
+                entry for entry in entries if entry[0].status == 'Pending'
+            ]
+            paid_ids = {transaction.id for transaction, _, _, _ in paid_entries}
+            pending_ids = {transaction.id for transaction, _, _, _ in pending_entries}
             summary[category] = {
-                'count': len(matching),
-                'quantity': sum(tx.pax for tx in matching),
+                'count': len(matching_ids),
+                'quantity': sum(quantity for _, _, quantity, _ in entries),
                 'revenue': str(sum(
-                    (Decimal(tx.amount) for tx in paid), Decimal('0.00')
+                    (amount for _, _, _, amount in paid_entries),
+                    Decimal('0.00')
                 )),
-                'paid_count': len(paid),
-                'pending_count': len(pending),
+                'paid_count': len(paid_ids),
+                'pending_count': len(pending_ids),
                 'pending_total': str(sum(
-                    (Decimal(tx.amount) for tx in pending), Decimal('0.00')
+                    (amount for _, _, _, amount in pending_entries),
+                    Decimal('0.00')
                 )),
                 'mpesa_revenue': str(sum(
                     (
-                        Decimal(tx.amount) for tx in paid
-                        if tx.payment_method in MPESA_PAYMENT_METHODS
+                        amount for transaction, _, _, amount in paid_entries
+                        if transaction.payment_method in MPESA_PAYMENT_METHODS
                     ),
                     Decimal('0.00')
                 )),
                 'cash_revenue': str(sum(
                     (
-                        Decimal(tx.amount) for tx in paid
-                        if tx.payment_method == 'Cash'
+                        amount for transaction, _, _, amount in paid_entries
+                        if transaction.payment_method == 'Cash'
                     ),
                     Decimal('0.00')
                 )),
                 'transactions': [{
-                    'id': tx.id,
-                    'date': tx.date,
-                    'customer_name': tx.customer_name,
-                    'amount': tx.amount,
-                    'status': tx.status,
-                    'payment_method': display_payment_method(tx.payment_method),
-                    'reference': tx.reference,
-                    'pax': tx.pax
-                } for tx in matching]
+                    'id': transaction.id,
+                    'date': transaction.date,
+                    'customer_name': transaction.customer_name,
+                    'amount': str(amount),
+                    'status': transaction.status,
+                    'payment_method': display_payment_method(
+                        transaction.payment_method
+                    ),
+                    'reference': transaction.reference,
+                    'pax': quantity
+                } for transaction, _, quantity, amount in entries]
             }
+
+        report_entries = [
+            (transaction, amount)
+            for transaction in transactions
+            for service_name, _, amount in transaction_service_lines(transaction)
+            if service_name in categories
+        ]
+        report_ids = {transaction.id for transaction, _ in report_entries}
+        paid_entries = [
+            (transaction, amount)
+            for transaction, amount in report_entries
+            if transaction.status == 'Paid'
+        ]
+        pending_entries = [
+            (transaction, amount)
+            for transaction, amount in report_entries
+            if transaction.status == 'Pending'
+        ]
+        paid_ids = {transaction.id for transaction, _ in paid_entries}
+        pending_ids = {transaction.id for transaction, _ in pending_entries}
         return {
             'date': selected_date,
             'categories': summary,
             'total_revenue': str(sum(
-                (Decimal(tx.amount) for tx in report_transactions if tx.status == 'Paid'),
-                Decimal('0.00')
+                (amount for _, amount in paid_entries), Decimal('0.00')
             )),
             'mpesa_revenue': str(sum(
                 (
-                    Decimal(tx.amount) for tx in report_transactions
-                    if tx.status == 'Paid'
-                    and tx.payment_method in MPESA_PAYMENT_METHODS
+                    amount for transaction, amount in paid_entries
+                    if transaction.payment_method in MPESA_PAYMENT_METHODS
                 ),
                 Decimal('0.00')
             )),
             'cash_revenue': str(sum(
                 (
-                    Decimal(tx.amount) for tx in report_transactions
-                    if tx.status == 'Paid' and tx.payment_method == 'Cash'
+                    amount for transaction, amount in paid_entries
+                    if transaction.payment_method == 'Cash'
                 ),
                 Decimal('0.00')
             )),
-            'total_transactions': sum(
-                tx.status == 'Paid' for tx in report_transactions
-            ),
-            'paid_bill_count': sum(
-                tx.status == 'Paid' for tx in report_transactions
-            ),
-            'pending_bill_count': sum(
-                tx.status == 'Pending' for tx in report_transactions
-            ),
+            'total_transactions': len(paid_ids),
+            'paid_bill_count': len(paid_ids),
+            'pending_bill_count': len(pending_ids),
             'pending_bill_total': str(sum(
-                (
-                    Decimal(tx.amount) for tx in report_transactions
-                    if tx.status == 'Pending'
-                ),
-                Decimal('0.00')
+                (amount for _, amount in pending_entries), Decimal('0.00')
             )),
-            'total_bill_count': len(report_transactions),
+            'total_bill_count': len(report_ids),
             'services': sorted(services),
             'transactions': [{
-                'id': tx.id,
-                'date': tx.date,
-                'customer_name': tx.customer_name,
-                'category': tx.category,
-                'amount': tx.amount,
-                'status': tx.status,
-                'payment_method': display_payment_method(tx.payment_method),
-                'reference': tx.reference,
-                'pax': tx.pax
-            } for tx in report_transactions]
+                'id': transaction.id,
+                'date': transaction.date,
+                'customer_name': transaction.customer_name,
+                'category': transaction.category,
+                'service_summary': ', '.join(
+                    f"{service_name} x{quantity}"
+                    for service_name, quantity, _ in
+                    transaction_service_lines(transaction)
+                ),
+                'amount': transaction.amount,
+                'status': transaction.status,
+                'payment_method': display_payment_method(
+                    transaction.payment_method
+                ),
+                'reference': transaction.reference,
+                'pax': transaction.pax
+            } for transaction in transactions if transaction.id in report_ids]
         }
 
     return {'error': 'Unknown portal section.'}, 404
@@ -3967,6 +5288,7 @@ def add_inventory_item():
     raw_reorder_level = request.form.get('reorder_level', '10').strip()
     raw_current_stock = request.form.get('current_stock', '0').strip()
     raw_unit_cost = request.form.get('unit_cost', '').strip()
+    raw_billing_price = request.form.get('billing_price', '').strip()
     preferred_supplier_id = request.form.get('preferred_supplier_id', type=int)
     location_id = request.form.get('location_id', type=int)
 
@@ -4010,6 +5332,16 @@ def add_inventory_item():
     except InvalidOperation:
         flash("Enter a valid unit cost.", "error")
         return redirect(url_for('inventory_dashboard'))
+    try:
+        billing_price = (
+            Decimal(raw_billing_price).quantize(
+                Decimal('0.01'), rounding=ROUND_HALF_UP
+            )
+            if raw_billing_price else None
+        )
+    except InvalidOperation:
+        flash("Enter a valid guest billing price.", "error")
+        return redirect(url_for('inventory_dashboard'))
 
     if (
         not name or len(name) > 120
@@ -4030,7 +5362,12 @@ def add_inventory_item():
                 or unit_cost > Decimal('99999999.99')
             )
         )
-        or (current_stock > 0 and (unit_cost is None or unit_cost <= 0))
+        or (
+            billing_price is not None and (
+                not billing_price.is_finite() or billing_price < 0
+                or billing_price > Decimal('99999999.99')
+            )
+        )
     ):
         flash("Enter valid inventory details.", "error")
         return redirect(url_for('inventory_dashboard'))
@@ -4052,6 +5389,7 @@ def add_inventory_item():
         reorder_level=reorder_level,
         current_stock=current_stock,
         unit_cost=unit_cost,
+        billing_price=billing_price,
         is_consumable=raw_is_consumable == 'true',
         preferred_supplier_id=preferred_supplier.id if preferred_supplier else None,
         location_id=location.id if location else None
@@ -4079,6 +5417,193 @@ def toggle_inventory_item(item_id):
     db.session.commit()
     flash(
         f"'{item.name}' {'activated' if item.is_active else 'deactivated'}.",
+        "success"
+    )
+    return redirect(url_for('inventory_dashboard'))
+
+@app.route('/inventory/<int:item_id>/delete', methods=['POST'])
+def delete_inventory_item(item_id):
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+    item = db.session.get(InventoryItem, item_id)
+    if not item:
+        return "Inventory item not found.", 404
+    if item.current_stock > 0:
+        flash(
+            "This item still has stock. Set the stock to zero before deleting it.",
+            "error"
+        )
+        return redirect(url_for('inventory_dashboard'))
+    linked = any([
+        StockMovement.query.filter_by(item_id=item.id).first(),
+        StoreRequisition.query.filter_by(item_id=item.id).first(),
+        AssetTracking.query.filter_by(item_id=item.id).first(),
+        ExpenseLine.query.filter_by(inventory_item_id=item.id).first(),
+        GoodsReceiptLine.query.filter_by(inventory_item_id=item.id).first(),
+        TransferItem.query.filter_by(item_id=item.id).first(),
+        FixedAsset.query.filter_by(inventory_item_id=item.id).first(),
+        TransactionLine.query.filter_by(inventory_item_id=item.id).first(),
+    ])
+    if linked:
+        flash(
+            "This item has stock history or linked records. Deactivate it instead.",
+            "error"
+        )
+        return redirect(url_for('inventory_dashboard'))
+    db.session.delete(item)
+    db.session.commit()
+    flash(f"'{item.name}' deleted.", "success")
+    return redirect(url_for('inventory_dashboard'))
+
+@app.route('/inventory/<int:item_id>/edit', methods=['POST'])
+def edit_inventory_item(item_id):
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+    item = db.session.get(InventoryItem, item_id)
+    if not item:
+        return "Inventory item not found.", 404
+
+    name = request.form.get('name', '').strip()
+    category = request.form.get('category', '').strip()
+    subcategory = request.form.get('subcategory', '').strip()
+    unit_of_measure = request.form.get('unit_of_measure', '').strip()
+    purchase_unit = request.form.get('purchase_unit', '').strip()
+    raw_factor = request.form.get('units_per_purchase_unit', '').strip()
+    raw_reorder = request.form.get('reorder_level', '').strip()
+    raw_unit_cost = request.form.get('unit_cost', '').strip()
+    raw_billing_price = request.form.get('billing_price', '').strip()
+    raw_is_consumable = request.form.get(
+        'is_consumable', 'true'
+    ).strip().lower()
+    preferred_supplier_id = request.form.get('preferred_supplier_id', type=int)
+    location_id = request.form.get('location_id', type=int)
+
+    factor = parse_quantity(raw_factor or '1')
+    reorder_level = parse_quantity(raw_reorder, allow_zero=True)
+    if factor is None or reorder_level is None:
+        flash("Enter valid purchase and reorder quantities.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    try:
+        unit_cost = (
+            Decimal(raw_unit_cost).quantize(
+                Decimal('0.01'), rounding=ROUND_HALF_UP
+            )
+            if raw_unit_cost else None
+        )
+        billing_price = (
+            Decimal(raw_billing_price).quantize(
+                Decimal('0.01'), rounding=ROUND_HALF_UP
+            )
+            if raw_billing_price else None
+        )
+    except InvalidOperation:
+        flash("Enter valid cost and billing prices.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    if (
+        not name or len(name) > 120
+        or not category or len(category) > 50
+        or not subcategory or len(subcategory) > 60
+        or not unit_of_measure or len(unit_of_measure) > 30
+        or not purchase_unit or len(purchase_unit) > 30
+        or factor <= 0 or factor > Decimal('1000000')
+        or raw_is_consumable not in {'true', 'false'}
+        or (
+            category in INVENTORY_CATEGORIES
+            and subcategory not in INVENTORY_CATEGORIES[category]
+        )
+        or (
+            unit_cost is not None and (
+                not unit_cost.is_finite() or unit_cost < 0
+                or unit_cost > Decimal('99999999.99')
+            )
+        )
+        or (
+            billing_price is not None and (
+                not billing_price.is_finite() or billing_price < 0
+                or billing_price > Decimal('99999999.99')
+            )
+        )
+    ):
+        flash("Enter valid item details.", "error")
+        return redirect(url_for('inventory_dashboard'))
+
+    duplicate = InventoryItem.query.filter(
+        db.func.lower(InventoryItem.name) == name.lower(),
+        InventoryItem.id != item.id
+    ).first()
+    if duplicate:
+        flash("An inventory item with this name already exists.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    supplier = (
+        db.session.get(Supplier, preferred_supplier_id)
+        if preferred_supplier_id else None
+    )
+    location = db.session.get(InventoryLocation, location_id) if location_id else None
+    if preferred_supplier_id and not supplier:
+        flash("Select a valid preferred supplier.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    if location_id and not location:
+        flash("Select a valid store location.", "error")
+        return redirect(url_for('inventory_dashboard'))
+
+    becoming_consumable = item.is_consumable is False and raw_is_consumable == 'true'
+    if becoming_consumable:
+        has_custody = AssetTracking.query.filter_by(item_id=item.id).first()
+        has_fixed_asset = FixedAsset.query.filter_by(
+            inventory_item_id=item.id
+        ).first()
+        if has_custody or has_fixed_asset:
+            flash(
+                "This durable item has custody or fixed-asset history. "
+                "It cannot be changed to a consumable.",
+                "error"
+            )
+            return redirect(url_for('inventory_dashboard'))
+
+    item.name = name
+    item.category = category
+    item.subcategory = subcategory
+    item.unit_of_measure = unit_of_measure
+    item.purchase_unit = purchase_unit
+    item.units_per_purchase_unit = factor
+    item.reorder_level = reorder_level
+    item.unit_cost = unit_cost
+    item.billing_price = billing_price
+    item.is_consumable = raw_is_consumable == 'true'
+    item.preferred_supplier_id = supplier.id if supplier else None
+    item.location_id = location.id if location else None
+    db.session.commit()
+    flash(f"'{item.name}' updated.", "success")
+    return redirect(url_for('inventory_dashboard'))
+
+@app.route('/inventory/<int:item_id>/billing', methods=['POST'])
+def set_inventory_billing(item_id):
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+    item = db.session.get(InventoryItem, item_id)
+    if not item:
+        return "Inventory item not found.", 404
+    raw_price = request.form.get('billing_price', '').strip()
+    try:
+        price = (
+            Decimal(raw_price).quantize(
+                Decimal('0.01'), rounding=ROUND_HALF_UP
+            )
+            if raw_price else None
+        )
+    except InvalidOperation:
+        flash("Enter a valid guest billing price.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    if price is not None and (
+        not price.is_finite() or price < 0
+        or price > Decimal('99999999.99')
+    ):
+        flash("Enter a valid guest billing price.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    item.billing_price = price if price else None
+    db.session.commit()
+    flash(
+        f"Guest billing price updated for '{item.name}'.",
         "success"
     )
     return redirect(url_for('inventory_dashboard'))
@@ -4115,6 +5640,116 @@ def set_inventory_location(item_id):
     flash(f"'{item.name}' moved to {location.name}.", "success")
     return redirect(url_for('inventory_dashboard'))
 
+def inventory_location_balance(item_id, location_id):
+    balance = Decimal('0.000')
+    for movement in StockMovement.query.filter_by(
+        item_id=item_id, location_id=location_id
+    ).all():
+        if movement.movement_type in {'IN', 'ADJUSTMENT_IN'}:
+            balance += movement.quantity
+        elif movement.movement_type in {'OUT', 'ADJUSTMENT_OUT'}:
+            balance -= movement.quantity
+    return balance
+
+@app.route('/inventory/<int:item_id>/move-stock', methods=['POST'])
+def move_inventory_stock(item_id):
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+    item = db.session.get(InventoryItem, item_id)
+    if not item:
+        return "Inventory item not found.", 404
+    source_id = request.form.get('source_location_id', type=int)
+    destination_id = request.form.get('destination_location_id', type=int)
+    quantity = parse_quantity(request.form.get('quantity', ''))
+    source = db.session.get(InventoryLocation, source_id) if source_id else None
+    destination = (
+        db.session.get(InventoryLocation, destination_id)
+        if destination_id else None
+    )
+    if not source or not destination or source.id == destination.id:
+        flash("Select two different store locations.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    if quantity is None or quantity <= 0:
+        flash("Enter a positive quantity to move.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    available = inventory_location_balance(item.id, source.id)
+    if quantity > available:
+        flash(
+            f"Only {available:.3f} {item.unit_of_measure} of {item.name} "
+            f"are available at {source.name}.",
+            "error"
+        )
+        return redirect(url_for('inventory_dashboard'))
+    reference = f"Stock move {source.name} to {destination.name}"[:100]
+    cost = item_unit_cost(item)
+    record_stock_movement(
+        item, 'ADJUSTMENT_OUT', quantity, reference,
+        unit_cost=cost, balance_after=item.current_stock,
+        location_id=source.id, reason_code='LOCATION_TRANSFER'
+    )
+    record_stock_movement(
+        item, 'ADJUSTMENT_IN', quantity, reference,
+        unit_cost=cost, balance_after=item.current_stock,
+        location_id=destination.id, reason_code='LOCATION_TRANSFER'
+    )
+    db.session.commit()
+    flash(
+        f"Moved {quantity:.3f} {item.unit_of_measure} of {item.name} "
+        f"from {source.name} to {destination.name}.",
+        "success"
+    )
+    return redirect(url_for('inventory_dashboard'))
+
+@app.route('/inventory/locations/<int:location_id>/edit', methods=['POST'])
+def edit_inventory_location(location_id):
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+    location = db.session.get(InventoryLocation, location_id)
+    if not location:
+        return "Store location not found.", 404
+    name = request.form.get('name', '').strip()
+    is_active = request.form.get('is_active') == 'on'
+    if not name or len(name) > 100:
+        flash("Enter a valid store location name.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    duplicate = InventoryLocation.query.filter(
+        db.func.lower(InventoryLocation.name) == name.lower(),
+        InventoryLocation.id != location.id
+    ).first()
+    if duplicate:
+        flash("A store location with this name already exists.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    location.name = name
+    location.is_active = is_active
+    db.session.commit()
+    flash(f"Store location '{name}' updated.", "success")
+    return redirect(url_for('inventory_dashboard'))
+
+@app.route('/inventory/locations/<int:location_id>/delete', methods=['POST'])
+def delete_inventory_location(location_id):
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+    location = db.session.get(InventoryLocation, location_id)
+    if not location:
+        return "Store location not found.", 404
+    used = (
+        InventoryItem.query.filter_by(location_id=location.id).first()
+        or StockMovement.query.filter_by(location_id=location.id).first()
+        or StoreRequisition.query.filter_by(location_id=location.id).first()
+        or AssetTracking.query.filter_by(location_id=location.id).first()
+    )
+    if used:
+        flash(
+            "This location has stock, movement, requisition, or asset history. "
+            "Deactivate it instead of deleting it.",
+            "error"
+        )
+        return redirect(url_for('inventory_dashboard'))
+    db.session.delete(location)
+    db.session.commit()
+    flash(f"Store location '{location.name}' deleted.", "success")
+    return redirect(url_for('inventory_dashboard'))
+
 @app.route('/inventory/locations/add', methods=['POST'])
 def add_inventory_location():
     if 'user' not in session or session.get('role') != 'admin':
@@ -4149,6 +5784,14 @@ def receive_inventory_stock():
     if not item:
         flash("Select a valid inventory item.", "error")
         return redirect(url_for('inventory_dashboard'))
+    location_id = request.form.get('location_id', type=int)
+    if location_id:
+        location = db.session.get(InventoryLocation, location_id)
+        if not location or not location.is_active:
+            flash("Select a valid active receiving store.", "error")
+            return redirect(url_for('inventory_dashboard'))
+    else:
+        location = item.location
     if quantity is None:
         flash("Enter a positive quantity.", "error")
         return redirect(url_for('inventory_dashboard'))
@@ -4211,10 +5854,16 @@ def receive_inventory_stock():
         return redirect(url_for('inventory_dashboard'))
     record_stock_movement(
         item, 'IN', quantity, reference,
-        unit_cost=receipt_unit_cost, balance_after=new_stock
+        unit_cost=receipt_unit_cost, balance_after=new_stock,
+        location_id=location.id if location else None
     )
     db.session.commit()
-    flash(f"Received {quantity:.3f} {item.unit_of_measure} of {item.name}.", "success")
+    destination_text = f" into {location.name}" if location else ""
+    flash(
+        f"Received {quantity:.3f} {item.unit_of_measure} of {item.name}"
+        f"{destination_text}.",
+        "success"
+    )
     return redirect(url_for('inventory_dashboard'))
 
 @app.route('/inventory/adjust', methods=['POST'])
@@ -4699,6 +6348,22 @@ def create_asset_recovery_bill(track_id):
     return redirect(url_for('recovery_receivables_panel'))
 
 # --- EXPENSES & LPO ROUTES ---
+@app.route('/bills')
+def bill_search_panel():
+    if 'user' not in session:
+        return redirect(url_for('login'))
+    if os.path.isfile(os.path.join(app.static_folder, 'react', 'assets', 'index.js')):
+        return render_template('react_app.html')
+    return redirect(url_for('index'))
+
+@app.route('/billing')
+def billing_panel():
+    if 'user' not in session:
+        return redirect(url_for('login'))
+    if os.path.isfile(os.path.join(app.static_folder, 'react', 'assets', 'index.js')):
+        return render_template('react_app.html')
+    return redirect(url_for('index'))
+
 @app.route('/expenses')
 def expenses_panel():
     if 'user' not in session:
@@ -6204,14 +7869,17 @@ def create_transfer():
 
     department_id = request.form.get('department_id', type=int)
     department = db.session.get(Department, department_id) if department_id else None
-    if not department:
-        destination_name = request.form.get('destination', '').strip()
-        department = Department.query.filter(
-            db.func.lower(Department.name) == destination_name.lower()
-        ).first()
-    if not department:
-        flash("Select a valid destination department for custody tracking.", "error")
+    if department_id and not department:
+        flash("Select a valid destination department or leave it blank.", "error")
         return redirect(url_for('transfers_panel'))
+    if not department:
+        department = Department.query.filter(
+            db.func.lower(Department.name) == 'general'
+        ).first()
+        if not department:
+            department = Department(name='General')
+            db.session.add(department)
+            db.session.flush()
 
     inventory_items = {
         item.id: item for item in InventoryItem.query.filter(
@@ -6223,12 +7891,28 @@ def create_transfer():
     if len(inventory_items) != len(parsed_item_ids):
         flash("Select valid durable inventory items.", "error")
         return redirect(url_for('transfers_panel'))
-    if any(
-        quantity > inventory_items[item_id].current_stock
-        for item_id, quantity in zip(parsed_item_ids, parsed_quantities)
-    ):
-        flash("A selected item has insufficient available stock.", "error")
-        return redirect(url_for('transfers_panel'))
+    origin_name = request.form.get('origin', 'Main Store').strip()
+    origin_location = InventoryLocation.query.filter(
+        db.func.lower(InventoryLocation.name) == origin_name.lower()
+    ).first()
+    for item_id, quantity in zip(parsed_item_ids, parsed_quantities):
+        item = inventory_items[item_id]
+        available = (
+            inventory_location_balance(item.id, origin_location.id)
+            if origin_location else item.current_stock
+        )
+        if (
+            origin_location and available == 0
+            and item.location_id == origin_location.id
+        ):
+            available = item.current_stock
+        if quantity > available:
+            flash(
+                f"Only {available:.3f} {item.unit_of_measure} of {item.name} "
+                f"are available at {origin_name}.",
+                "error"
+            )
+            return redirect(url_for('transfers_panel'))
 
     prior_stocks = {
         item_id: item.current_stock for item_id, item in inventory_items.items()
@@ -6240,7 +7924,7 @@ def create_transfer():
     new_trf = AssetTransfer(
         id=new_id,
         date_sent=datetime.now().strftime('%Y-%m-%d %H:%M'),
-        origin=request.form.get('origin', 'Main Store'),
+        origin=origin_name,
         destination=request.form.get('destination', ''),
         department_id=department.id,
         requested_by=request.form.get('requested_by', ''),
@@ -6272,7 +7956,7 @@ def create_transfer():
         tracking = AssetTracking(
             item_id=item_id,
             department_id=department.id,
-            location_id=item.location_id,
+            location_id=origin_location.id if origin_location else item.location_id,
             transfer_id=new_id,
             quantity=quantity,
             borrower_name=request.form.get('custodian', ''),
@@ -6296,7 +7980,8 @@ def create_transfer():
             item, 'OUT', quantity, f"Transfer {new_id}",
             unit_cost=unit_cost,
             balance_after=prior_stock - quantity,
-            department_id=department.id
+            department_id=department.id,
+            location_id=origin_location.id if origin_location else None
         )
         capitalize_tracking_asset(
             tracking, unit_cost, transfer_item_id=transfer_line.id
@@ -6372,6 +8057,80 @@ def view_transfer_return_slip(transfer_id):
         })
     )
 
+def build_transfer_recovery(transfer):
+    lines = TransferItem.query.filter_by(transfer_id=transfer.id).all()
+    discrepant = [line for line in lines if line.damaged + line.missing > 0]
+    if not discrepant:
+        return None, "This transfer has no damaged or missing items to recover."
+    total_amount = Decimal('0.00')
+    description_parts = []
+    used_nbv = True
+    first_fixed_asset_id = None
+    for line in discrepant:
+        fixed_asset = None
+        if line.asset_tracking_id:
+            fixed_asset = FixedAsset.query.filter_by(
+                asset_tracking_id=line.asset_tracking_id
+            ).first()
+        if not fixed_asset:
+            fixed_asset = FixedAsset.query.filter_by(
+                transfer_item_id=line.id
+            ).first()
+        affected = line.damaged + line.missing
+        if (
+            fixed_asset and fixed_asset.recovery_basis is not None
+            and Decimal(str(fixed_asset.recovery_basis)) > 0
+        ):
+            line_amount = Decimal(str(fixed_asset.recovery_basis)).quantize(
+                Decimal('0.01'), rounding=ROUND_HALF_UP
+            )
+            if first_fixed_asset_id is None:
+                first_fixed_asset_id = fixed_asset.id
+        else:
+            used_nbv = False
+            unit_cost = (
+                Decimal(line.unit_cost_at_issue)
+                if line.unit_cost_at_issue is not None else None
+            )
+            if unit_cost is None and line.asset_tracking_id:
+                tracking = db.session.get(AssetTracking, line.asset_tracking_id)
+                if tracking and tracking.unit_cost_at_issue is not None:
+                    unit_cost = Decimal(tracking.unit_cost_at_issue)
+            if unit_cost is None:
+                unit_cost = item_unit_cost(line.inventory_item)
+            if unit_cost is None or unit_cost <= 0:
+                return None, (
+                    f"Set a valid unit cost for {line.name} before recovery."
+                )
+            line_amount = (unit_cost * affected).quantize(
+                Decimal('0.01'), rounding=ROUND_HALF_UP
+            )
+        total_amount += line_amount
+        if total_amount > Decimal('999999999.99'):
+            return None, "The recovery estimate is outside the supported range."
+        description_parts.append(f"{line.name} x{affected}")
+    reference = generate_prefixed_id('RECOVERY_RECEIVABLE')
+    issue_date = datetime.now().date()
+    receivable = RecoveryReceivable(
+        reference=reference,
+        transfer_id=transfer.id,
+        fixed_asset_id=first_fixed_asset_id,
+        borrower_name=transfer.custodian,
+        department_id=transfer.department_id,
+        description=(
+            f"Asset recovery for transfer {transfer.id}: "
+            + ", ".join(description_parts)
+        )[:500],
+        basis='NBV' if used_nbv else 'ISSUE_COST',
+        amount=total_amount,
+        amount_settled=Decimal('0.00'),
+        issue_date=issue_date,
+        due_date=issue_date + timedelta(days=30),
+        status='OPEN',
+        created_by=session.get('user')
+    )
+    return receivable, None
+
 @app.route('/return_transfer/<transfer_id>', methods=['POST'])
 def return_transfer(transfer_id):
     if 'user' not in session or session.get('role') != 'admin':
@@ -6397,6 +8156,9 @@ def return_transfer(transfer_id):
         return redirect(url_for('transfers_panel'))
 
     items = TransferItem.query.filter_by(transfer_id=transfer.id).all()
+    return_location = InventoryLocation.query.filter(
+        db.func.lower(InventoryLocation.name) == (transfer.origin or '').lower()
+    ).first()
     current_status = transfer.status
     return_values = []
     try:
@@ -6543,10 +8305,34 @@ def return_transfer(transfer_id):
                 department_id=(
                     transfer.department_id
                     or (tracking.department_id if tracking else None)
-                )
+                ),
+                location_id=return_location.id if return_location else None
             )
     db.session.commit()
-    flash(f"Return details saved for transfer {transfer.id}.", "success")
+    recovery_reference = None
+    if new_status == 'Discrepancy':
+        existing_receivable = RecoveryReceivable.query.filter_by(
+            transfer_id=transfer.id
+        ).first()
+        if not existing_receivable:
+            receivable, recovery_error = build_transfer_recovery(transfer)
+            if receivable:
+                db.session.add(receivable)
+                db.session.commit()
+                recovery_reference = receivable.reference
+            elif recovery_error:
+                flash(
+                    f"Return saved, but recovery could not be created: {recovery_error}",
+                    "error"
+                )
+    if recovery_reference:
+        flash(
+            f"Return details saved. Recovery receivable {recovery_reference} "
+            "was raised automatically.",
+            "success"
+        )
+    else:
+        flash(f"Return details saved for transfer {transfer.id}.", "success")
     return redirect(url_for('transfers_panel'))
 
 @app.route('/create_recovery_bill/<transfer_id>', methods=['POST'])

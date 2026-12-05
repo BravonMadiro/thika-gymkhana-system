@@ -30,10 +30,10 @@
         
         <!-- Header -->
         <div class="text-center border-b pb-4 space-y-1">
-            <h1 class="text-2xl font-extrabold uppercase tracking-wider text-emerald-900">Thika Gymkhana Club</h1>
-            <h2 class="text-xs font-bold text-gray-500 uppercase">P.O. Box ... Thika, Kenya | Procurement & Maintenance Dept</h2>
+            {% include '_club_letterhead.html' %}
+            <h2 class="text-xs font-bold text-gray-500 uppercase">Procurement & Maintenance Dept</h2>
             <div class="inline-block mt-2 bg-emerald-100 text-emerald-800 text-xs font-bold px-3 py-1 rounded uppercase tracking-wide">
-                Official {{ exp.doc_type }} (Local Purchase Order)
+                Official {{ 'Bill Requisition' if exp.doc_type == 'Bill' else 'Local Purchase Order' }}
             </div>
         </div>
 
@@ -44,6 +44,7 @@
                 <p><span class="font-semibold text-gray-600">Date Issued:</span> {{ exp.date_created }}</p>
                 <p><span class="font-semibold text-gray-600">Authorized By:</span> <span class="uppercase font-bold">{{ exp.logged_by }}</span></p>
                 <p><span class="font-semibold text-gray-600">Supplier:</span> <span class="font-bold text-gray-900">{{ exp.supplier.name if exp.supplier else '—' }}</span></p>
+                {% if exp.doc_type == 'Bill' %}<p><span class="font-semibold text-gray-600">Supplier invoice ref:</span> <span class="font-bold text-gray-900">{{ exp.invoice_ref if exp.invoice_ref and exp.invoice_ref != 'Pending' else 'Pending' }}</span></p>{% endif %}
             </div>
             <div class="space-y-1 text-right">
                 <p><span class="font-semibold text-gray-600">Assigned Caretaker:</span> <span class="font-bold text-gray-900">{{ exp.caretaker_name }}</span></p>
@@ -54,7 +55,7 @@
 
         <!-- Item Specifications Table -->
         <div>
-            <h3 class="text-xs font-bold text-gray-700 uppercase tracking-wide mb-2">Requested Items / Repairs</h3>
+            <h3 class="text-xs font-bold text-gray-700 uppercase tracking-wide mb-2">{{ 'Bill Items' if exp.doc_type == 'Bill' else 'Requested Items / Repairs' }}</h3>
             <table class="min-w-full divide-y divide-gray-200 border text-xs">
                 <thead class="bg-gray-100 text-gray-600 uppercase text-[10px]">
                     <tr>
@@ -85,7 +86,7 @@
                 </tbody>
                 <tfoot class="bg-gray-50">
                     <tr>
-                        <td class="px-3 py-3 font-bold text-right text-gray-700" colspan="4">Estimated Total:</td>
+                        <td class="px-3 py-3 font-bold text-right text-gray-700" colspan="4">{{ 'Bill Total' if exp.doc_type == 'Bill' else 'Estimated Total' }}:</td>
                         <td class="px-3 py-3 text-right font-extrabold text-emerald-900 text-sm">KSh {{ exp.estimated_amount|kes }}</td>
                     </tr>
                 </tfoot>
@@ -95,8 +96,13 @@
         <!-- Terms & Signatures -->
         <div class="text-[11px] text-gray-500 space-y-1 border-t pt-4">
             <p class="font-bold text-gray-700 uppercase">Terms & Conditions:</p>
+            {% if exp.doc_type == 'Bill' %}
+            <p>1. This bill requisition records the supplier invoice for approval and payment.</p>
+            <p>2. Attach the supplier invoice/receipt and delivery note when returning for reconciliation and payment.</p>
+            {% else %}
             <p>1. Please supply items exactly as specified above.</p>
             <p>2. Attach this LPO document along with your store tax invoice/receipt upon returning for reconciliation and payment.</p>
+            {% endif %}
         </div>
 
         <div class="pt-6 border-t grid grid-cols-1 sm:grid-cols-2 gap-6 sm:gap-8 text-xs">
