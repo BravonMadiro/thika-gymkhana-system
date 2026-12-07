@@ -18,10 +18,10 @@
     <!-- Action Bar (Hidden when printing) -->
     <div class="no-print mb-4 flex gap-3">
         <button onclick="window.print()" class="bg-emerald-700 hover:bg-emerald-800 text-white text-xs px-4 py-2 rounded font-semibold shadow transition flex items-center gap-1">
-            🖨️ Print / Save as PDF
+            Print or save as PDF
         </button>
         <button onclick="window.close()" class="bg-gray-200 hover:bg-gray-300 text-gray-800 text-xs px-4 py-2 rounded font-semibold shadow transition">
-            ✕ Close Window
+            Close window
         </button>
     </div>
 
@@ -31,7 +31,7 @@
         <!-- Header -->
         <div class="text-center border-b pb-4 space-y-1">
             {% include '_club_letterhead.html' %}
-            <h2 class="text-xs font-bold text-gray-500 uppercase">Procurement & Maintenance Dept</h2>
+            <h2 class="text-xs font-bold text-gray-500 uppercase">Procurement and maintenance</h2>
             <div class="inline-block mt-2 bg-emerald-100 text-emerald-800 text-xs font-bold px-3 py-1 rounded uppercase tracking-wide">
                 Official {{ 'Bill Requisition' if exp.doc_type == 'Bill' else 'Local Purchase Order' }}
             </div>

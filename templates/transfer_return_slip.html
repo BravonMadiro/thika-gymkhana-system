@@ -17,17 +17,17 @@
 
     <div class="no-print mb-4 flex gap-3">
         <button onclick="window.print()" class="bg-emerald-700 hover:bg-emerald-800 text-white text-xs px-4 py-2 rounded font-semibold shadow transition">
-            🖨️ Print Return Audit Slip
+            Print return slip
         </button>
         <button onclick="window.close()" class="bg-gray-200 hover:bg-gray-300 text-gray-800 text-xs px-4 py-2 rounded font-semibold shadow transition">
-            ✕ Close Window
+            Close window
         </button>
     </div>
 
     <div class="slip-container bg-white w-full max-w-2xl p-4 sm:p-8 rounded-lg shadow-md border border-gray-200 text-gray-800 space-y-6">
         <div class="text-center border-b pb-4 space-y-1">
             {% include '_club_letterhead.html' %}
-            <h2 class="text-xs font-bold text-gray-500 uppercase">Multi-Item Asset Reconciliation & Audit Report</h2>
+            <h2 class="text-xs font-bold text-gray-500 uppercase">Multi-item asset reconciliation report</h2>
             
             {% if trf.status == 'Discrepancy' %}
                 <div class="inline-block mt-2 bg-red-100 text-red-800 text-xs font-bold px-3 py-1 rounded uppercase tracking-wide">
@@ -47,7 +47,7 @@
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs bg-gray-50 p-4 rounded border">
             <div class="space-y-1">
                 <p><span class="font-semibold text-gray-600">Transfer ID:</span> <span class="font-mono font-bold text-blue-800">{{ trf.id }}</span></p>
-                <p><span class="font-semibold text-gray-600">Original Route:</span> {{ trf.origin }} ➔ <b>{{ trf.destination }}</b></p>
+                <p><span class="font-semibold text-gray-600">Original Route:</span> {{ trf.origin }} to <b>{{ trf.destination }}</b></p>
                 <p><span class="font-semibold text-gray-600">Custodian:</span> <span class="uppercase font-bold">{{ trf.custodian }}</span></p>
             </div>
             <div class="space-y-1 text-right">
@@ -57,7 +57,7 @@
         </div>
 
         <div>
-            <h3 class="text-xs font-bold text-gray-700 uppercase tracking-wide mb-2">Detailed Item Reconciliation</h3>
+            <h3 class="text-xs font-bold text-gray-700 uppercase tracking-wide mb-2">Item reconciliation</h3>
             <table class="min-w-full divide-y divide-gray-200 border text-xs">
                 <thead class="bg-gray-100 text-gray-600 uppercase text-[10px]">
                     <tr>

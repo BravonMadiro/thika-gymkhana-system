@@ -3,7 +3,7 @@ import io
 import os
 import tempfile
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import patch
 from openpyxl import Workbook, load_workbook
@@ -1378,6 +1378,253 @@ class SQLiteApplicationTests(unittest.TestCase):
             )
             self.assertEqual(receivable.status, 'OPEN')
             self.assertEqual(app_module.Expense.query.count(), 0)
+
+    def _discrepancy_transfer(self, item_name):
+        with self.app.app_context():
+            item = app_module.InventoryItem(
+                name=item_name,
+                category='Events & Banqueting',
+                subcategory='Audio-Visual Equipment',
+                unit_of_measure='Units',
+                current_stock=10,
+                unit_cost='100.00',
+                is_consumable=False
+            )
+            app_module.db.session.add(item)
+            app_module.db.session.commit()
+            item_id = item.id
+
+        created = self.client.post('/create_transfer', data={
+            'item_id[]': [str(item_id)],
+            'qty_sent[]': ['3'],
+            'origin': 'Main Store',
+            'destination': 'Events',
+            'requested_by': 'Events',
+            'custodian': 'Caretaker',
+            'return_date': (date.today() + timedelta(days=2)).isoformat()
+        })
+        self.assertEqual(created.status_code, 302)
+        with self.app.app_context():
+            transfer_id = app_module.AssetTransfer.query.one().id
+
+        with self.client.session_transaction() as session:
+            session['user'] = 'approver'
+            session['role'] = 'admin'
+        returned = self.client.post(f'/return_transfer/{transfer_id}', data={
+            'good_0': '2',
+            'damaged_0': '1',
+            'discrepancy_notes': 'One unit damaged in transit'
+        })
+        self.assertEqual(returned.status_code, 302)
+        with self.client.session_transaction() as session:
+            session['user'] = 'admin'
+            session['role'] = 'admin'
+        with self.app.app_context():
+            receivable = app_module.RecoveryReceivable.query.filter_by(
+                transfer_id=transfer_id
+            ).one()
+            return transfer_id, receivable.id
+
+    def test_partial_recovery_keeps_custody_and_settlement_releases_it(self):
+        transfer_id, receivable_id = self._discrepancy_transfer(
+            'Resolution Test Projector'
+        )
+        payload = self.client.get('/api/portal/transfers').get_json()
+        self.assertEqual(payload['active_count'], 1)
+        self.assertEqual(payload['transfers'][0]['status'], 'Discrepancy')
+        self.assertEqual(
+            payload['transfers'][0]['recovery_receivable_reference'][:3], 'RCV'
+        )
+
+        partial = self.client.post(
+            f'/recovery_receivables/{receivable_id}/settle',
+            data={
+                'amount': '40.00',
+                'method': 'CASH',
+                'reference': 'PART-1'
+            }
+        )
+        self.assertEqual(partial.status_code, 302)
+        with self.app.app_context():
+            transfer = app_module.db.session.get(
+                app_module.AssetTransfer, transfer_id
+            )
+            receivable = app_module.db.session.get(
+                app_module.RecoveryReceivable, receivable_id
+            )
+            self.assertEqual(transfer.status, 'Discrepancy')
+            self.assertEqual(receivable.status, 'PARTIALLY_SETTLED')
+        self.assertEqual(
+            self.client.get('/api/portal/transfers').get_json()['active_count'],
+            1
+        )
+
+        final = self.client.post(
+            f'/recovery_receivables/{receivable_id}/settle',
+            data={
+                'amount': '60.00',
+                'method': 'MPESA',
+                'reference': 'FINAL-1'
+            }
+        )
+        self.assertEqual(final.status_code, 302)
+        with self.app.app_context():
+            transfer = app_module.db.session.get(
+                app_module.AssetTransfer, transfer_id
+            )
+            receivable = app_module.db.session.get(
+                app_module.RecoveryReceivable, receivable_id
+            )
+            self.assertEqual(receivable.status, 'SETTLED')
+            self.assertEqual(transfer.status, 'Resolved & Paid')
+        self.assertEqual(
+            self.client.get('/api/portal/transfers').get_json()['active_count'],
+            0
+        )
+
+        # A resolved transfer cannot be reconciled a second time.
+        with self.client.session_transaction() as session:
+            session['user'] = 'approver'
+            session['role'] = 'admin'
+        retry = self.client.post(f'/return_transfer/{transfer_id}', data={
+            'good_0': '3',
+            'damaged_0': '0',
+            'discrepancy_notes': ''
+        })
+        self.assertEqual(retry.status_code, 302)
+        with self.app.app_context():
+            transfer = app_module.db.session.get(
+                app_module.AssetTransfer, transfer_id
+            )
+            self.assertEqual(transfer.status, 'Resolved & Paid')
+
+    def test_write_off_recovery_releases_the_transfer(self):
+        transfer_id, receivable_id = self._discrepancy_transfer(
+            'Write Off Test Projector'
+        )
+        written = self.client.post(
+            f'/recovery_receivables/{receivable_id}/write_off',
+            data={'reason': 'Member left the club'}
+        )
+        self.assertEqual(written.status_code, 302)
+        with self.app.app_context():
+            transfer = app_module.db.session.get(
+                app_module.AssetTransfer, transfer_id
+            )
+            receivable = app_module.db.session.get(
+                app_module.RecoveryReceivable, receivable_id
+            )
+            self.assertEqual(receivable.status, 'WRITTEN_OFF')
+            self.assertEqual(transfer.status, 'Resolved')
+        self.assertEqual(
+            self.client.get('/api/portal/transfers').get_json()['active_count'],
+            0
+        )
+
+    def test_backfill_creates_assets_for_returned_and_lost_dispatches(self):
+        with self.app.app_context():
+            item = app_module.InventoryItem(
+                name='Backfill Test Chairs',
+                category='Events & Banqueting',
+                subcategory='Furniture',
+                unit_of_measure='Pieces',
+                current_stock=6,
+                unit_cost='120.00',
+                is_consumable=False
+            )
+            department = app_module.Department(name='Backfill Events')
+            app_module.db.session.add_all([item, department])
+            app_module.db.session.flush()
+            now = datetime.now()
+            transfer = app_module.AssetTransfer(
+                id='TRF9001',
+                date_sent=now.strftime('%Y-%m-%d %H:%M'),
+                origin='Main Store',
+                destination='Events',
+                department_id=department.id,
+                requested_by='Events',
+                custodian='Caretaker',
+                return_date=(date.today() + timedelta(days=5)).isoformat(),
+                status='Discrepancy'
+            )
+            app_module.db.session.add(transfer)
+            app_module.db.session.flush()
+            lost = app_module.AssetTracking(
+                item_id=item.id,
+                transfer_id=transfer.id,
+                department_id=department.id,
+                borrower_name='Caretaker',
+                quantity=2,
+                status='DAMAGED_LOST',
+                borrowed_at=now,
+                returned_at=now,
+                recovery_triggered=True
+            )
+            stored = app_module.AssetTracking(
+                item_id=item.id,
+                transfer_id=transfer.id,
+                department_id=department.id,
+                borrower_name='Caretaker',
+                quantity=1,
+                status='RETURNED_GOOD',
+                borrowed_at=now,
+                returned_at=now
+            )
+            app_module.db.session.add_all([lost, stored])
+            app_module.db.session.flush()
+            app_module.db.session.add_all([
+                app_module.TransferItem(
+                    transfer_id=transfer.id,
+                    item_id=item.id,
+                    asset_tracking_id=lost.id,
+                    name=item.name,
+                    sent=2,
+                    returned_good=1,
+                    damaged=1,
+                    missing=0,
+                    unit_cost_at_issue=Decimal('120.00')
+                ),
+                app_module.TransferItem(
+                    transfer_id=transfer.id,
+                    item_id=item.id,
+                    asset_tracking_id=stored.id,
+                    name=item.name,
+                    sent=1,
+                    returned_good=1,
+                    damaged=0,
+                    missing=0,
+                    unit_cost_at_issue=Decimal('120.00')
+                )
+            ])
+            app_module.db.session.commit()
+            lost_id, stored_id = lost.id, stored.id
+
+            created = app_module.backfill_fixed_assets()
+            app_module.db.session.commit()
+            self.assertEqual(created, 2)
+
+            lost_asset = app_module.FixedAsset.query.filter_by(
+                asset_tracking_id=lost_id
+            ).one()
+            stored_asset = app_module.FixedAsset.query.filter_by(
+                asset_tracking_id=stored_id
+            ).one()
+            self.assertEqual(lost_asset.status, 'LOST')
+            self.assertFalse(lost_asset.is_capitalized)
+            self.assertEqual(
+                Decimal(str(lost_asset.recovery_basis)), Decimal('120.00')
+            )
+            self.assertEqual(
+                Decimal(str(lost_asset.acquisition_cost)), Decimal('240.00')
+            )
+            self.assertEqual(stored_asset.status, 'IN_STORE')
+            self.assertFalse(stored_asset.is_capitalized)
+            self.assertIsNone(stored_asset.recovery_basis)
+
+            # Running again must not duplicate the records.
+            self.assertEqual(app_module.backfill_fixed_assets(), 0)
+            app_module.db.session.commit()
+            self.assertEqual(app_module.FixedAsset.query.count(), 2)
 
     def test_inventory_api_reports_valuation_consumption_and_csv(self):
         with self.app.app_context():
@@ -2804,7 +3051,12 @@ class SQLiteApplicationTests(unittest.TestCase):
         self.assertTrue(response.location.startswith('/invoice/'))
         invoice = self.client.get(response.location)
         self.assertEqual(invoice.status_code, 200)
-        self.assertIn(b'Guest (2 Pax)', invoice.data)
+        # The party size belongs to the bill, not to the customer's name.
+        self.assertNotIn(b'Guest (2 Pax)', invoice.data)
+        self.assertIn(b'Customer:', invoice.data)
+        self.assertIn(b'>Guest<', invoice.data)
+        self.assertIn(b'Guests / pax:', invoice.data)
+        self.assertIn(b'2 &times; 200.00', invoice.data)
         with self.app.app_context():
             transaction = app_module.Transaction.query.one()
             self.assertEqual(transaction.amount, '400.00')

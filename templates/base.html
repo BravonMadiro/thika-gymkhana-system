@@ -23,29 +23,29 @@
             <!-- Operations Dropdown -->
             <div class="relative" x-data="{ open: false }">
                 <button @click="open = !open" @click.away="open = false" class="bg-amber-600 hover:bg-amber-700 text-white px-3.5 py-2 rounded-md text-sm font-semibold transition flex items-center space-x-1">
-                    <span>📦 Operations</span>
+                    <span>Operations</span>
                 </button>
                 <div x-show="open" x-transition class="absolute right-0 mt-2 w-52 bg-white rounded-md shadow-xl py-2 z-50 text-gray-800 border" style="display: none;">
-                    <a href="{{ url_for('expenses_panel') }}" class="block px-4 py-2.5 text-sm hover:bg-amber-50">📋 Procurement & LPOs</a>
-                    <a href="/transfers" class="block px-4 py-2.5 text-sm hover:bg-amber-50">🚚 Asset Transfers</a>
-                    <a href="{{ url_for('inventory_dashboard') }}" class="block px-4 py-2.5 text-sm hover:bg-amber-50">📦 Inventory</a>
-                    <a href="/analytics" class="block px-4 py-2.5 text-sm hover:bg-amber-50">📊 Operational Analytics</a>
+                    <a href="{{ url_for('expenses_panel') }}" class="block px-4 py-2.5 text-sm hover:bg-amber-50">Procurement and LPOs</a>
+                    <a href="/transfers" class="block px-4 py-2.5 text-sm hover:bg-amber-50">Asset transfers</a>
+                    <a href="{{ url_for('inventory_dashboard') }}" class="block px-4 py-2.5 text-sm hover:bg-amber-50">Inventory</a>
+                    <a href="/analytics" class="block px-4 py-2.5 text-sm hover:bg-amber-50">Operational analytics</a>
                 </div>
             </div>
 
             <!-- HR & Attendance Dropdown -->
             <div class="relative" x-data="{ open: false }">
                 <button @click="open = !open" @click.away="open = false" class="bg-cyan-700 hover:bg-cyan-800 text-white px-3.5 py-2 rounded-md text-sm font-semibold transition flex items-center space-x-1">
-                    <span>👥 HR & Attendance</span>
+                    <span>HR and attendance</span>
                 </button>
                 <div x-show="open" x-transition class="absolute right-0 mt-2 w-56 bg-white rounded-md shadow-xl py-2 z-50 text-gray-800 border" style="display: none;">
-                    <a href="/hr/attendance" class="block px-4 py-2.5 text-sm hover:bg-cyan-50">📅 Daily Attendance</a>
-                    <a href="/hr/staff/add" class="block px-4 py-2.5 text-sm hover:bg-cyan-50">➕ Register Employee</a>
-                    <a href="/hr/report" class="block px-4 py-2.5 text-sm hover:bg-cyan-50 border-t">📊 Payroll Summary</a>
+                    <a href="/hr/attendance" class="block px-4 py-2.5 text-sm hover:bg-cyan-50">Daily attendance</a>
+                    <a href="/hr/staff/add" class="block px-4 py-2.5 text-sm hover:bg-cyan-50">Register employee</a>
+                    <a href="/hr/report" class="block px-4 py-2.5 text-sm hover:bg-cyan-50 border-t">Payroll summary</a>
                 </div>
             </div>
 
-            <a href="/admin" class="bg-purple-600 hover:bg-purple-700 text-white px-3.5 py-2 rounded-md text-sm font-semibold">⚙️ Admin</a>
+            <a href="/admin" class="bg-purple-600 hover:bg-purple-700 text-white px-3.5 py-2 rounded-md text-sm font-semibold">Administration</a>
             <a href="/logout" class="bg-red-600 hover:bg-red-700 text-white px-3.5 py-2 rounded-md text-sm font-semibold">Logout</a>
         </div>
     </nav>

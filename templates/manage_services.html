@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Manage Services - Thika Gymkhana</title>
+    <title>Manage services - Thika Gymkhana</title>
     <script src="https://cdn.tailwindcss.com"></script>
 </head>
 <body class="bg-gray-100 font-sans p-3 sm:p-8">
@@ -12,7 +12,7 @@
         <!-- Header -->
         <div class="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-4 bg-white p-4 sm:p-6 rounded-lg shadow-sm border border-gray-200">
             <div>
-                <h1 class="text-xl font-black text-gray-900 tracking-tight">🛠️ Manage Services</h1>
+                <h1 class="text-xl font-black text-gray-900 tracking-tight">Manage services</h1>
                 <p class="text-xs text-gray-500 font-semibold mt-1">Add services and update their names, account numbers, or prices. Existing bills keep their recorded amounts.</p>
             </div>
             <a href="{{ url_for('expenses_panel') }}" class="bg-gray-800 hover:bg-gray-900 text-white font-bold px-4 py-2 rounded text-xs shadow">
@@ -22,7 +22,7 @@
 
         <!-- Add Service Form -->
         <div class="bg-white p-6 rounded-lg shadow-sm border border-gray-200">
-            <h3 class="font-bold text-xs text-gray-700 uppercase tracking-wider mb-4">Add New Service</h3>
+            <h3 class="font-bold text-xs text-gray-700 uppercase tracking-wider mb-4">Add new service</h3>
             <form action="{{ url_for('manage_services') }}" method="POST" class="grid sm:grid-cols-4 gap-3">
                 <input type="hidden" name="action" value="add">
                 <input type="text" name="service_name" placeholder="Service name" maxlength="100" required class="border rounded p-2 text-xs bg-gray-50 focus:bg-white">
@@ -37,7 +37,7 @@
         <!-- Existing Services List -->
         <div class="bg-white rounded-lg shadow-sm border border-gray-200 overflow-hidden">
             <div class="p-4 border-b border-gray-200 bg-gray-50">
-                <h3 class="font-bold text-xs text-gray-700 uppercase tracking-wider">Active Services List</h3>
+                <h3 class="font-bold text-xs text-gray-700 uppercase tracking-wider">Active services</h3>
             </div>
             <div class="divide-y divide-gray-200">
                 {% for s in service_records %}

@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Procurement & Recovery Register - Thika Gymkhana</title>
+    <title>Procurement and recovery register - Thika Gymkhana</title>
     <script src="https://cdn.tailwindcss.com"></script>
 </head>
 <body class="bg-gray-100 font-sans min-h-screen flex flex-col">
@@ -15,8 +15,8 @@
                 <p class="text-xs text-emerald-200">Procurement Analytics, LPO, Bills & Recovery Register</p>
             </div>
             <div class="flex flex-wrap gap-2 items-center">
-                <a href="{{ url_for('procurement_analytics') }}" class="bg-purple-700 hover:bg-purple-600 text-white text-xs px-3 py-2 rounded font-medium transition">📈 Variance Analytics</a>
-                <a href="/transfers" class="bg-blue-600 hover:bg-blue-700 text-white text-xs px-3 py-2 rounded font-medium transition">🚚 Asset Transfers</a>
+                <a href="{{ url_for('procurement_analytics') }}" class="bg-purple-700 hover:bg-purple-600 text-white text-xs px-3 py-2 rounded font-medium transition">Variance analytics</a>
+                <a href="/transfers" class="bg-blue-600 hover:bg-blue-700 text-white text-xs px-3 py-2 rounded font-medium transition">Asset transfers</a>
                 <a href="/" class="bg-emerald-700 hover:bg-emerald-600 text-white text-xs px-3 py-2 rounded font-medium transition">Dashboard</a>
                 <a href="/logout" class="bg-red-600 hover:bg-red-700 text-white text-xs px-3 py-2 rounded font-medium transition ml-2">Logout</a>
             </div>
@@ -49,7 +49,7 @@
             <!-- Left Column: Generate LPO / Bill Requisition -->
             <div class="bg-white p-4 sm:p-6 rounded-lg shadow-md lg:col-span-1 h-fit space-y-4">
                 <div>
-                    <h2 class="text-lg font-semibold text-gray-800">1. Create Requisition</h2>
+                    <h2 class="text-lg font-semibold text-gray-800">1. Create requisition</h2>
                     <p class="text-xs text-gray-500">Choose document type before purchasing.</p>
                 </div>
                 
@@ -90,7 +90,7 @@
                 <div class="bg-white rounded-lg shadow-md overflow-hidden">
                     <div class="px-6 py-4 border-b flex flex-col md:flex-row justify-between items-start md:items-center gap-3">
                         <div>
-                            <h2 class="text-lg font-semibold text-gray-800">2. Procurement & Recovery Register</h2>
+                            <h2 class="text-lg font-semibold text-gray-800">2. Procurement and recovery register</h2>
                             <p class="text-xs text-gray-500">Showing filtered records</p>
                         </div>
                         <!-- Filter Tabs -->
@@ -135,8 +135,8 @@
                                         <br>
                                         <span class="font-bold text-gray-900 mt-1 inline-block">{{ exp.id }}</span>
                                         <div class="flex gap-2 mt-1">
-                                            <a href="/lpo/{{ exp.id }}" target="_blank" class="text-blue-600 hover:underline text-[10px]" title="Print A4 Liability Notice">📄 A4 Notice</a>
-                                            <a href="/lpo_thermal/{{ exp.id }}" target="_blank" class="text-emerald-700 hover:underline text-[10px]" title="Print Thermal Slip">🖨️ Thermal</a>
+                                            <a href="/lpo/{{ exp.id }}" target="_blank" class="text-blue-600 hover:underline text-[10px]" title="Print A4 Liability Notice">A4 notice</a>
+                                            <a href="/lpo_thermal/{{ exp.id }}" target="_blank" class="text-emerald-700 hover:underline text-[10px]" title="Print Thermal Slip">Thermal</a>
                                         </div>
                                     </td>
                                     <td class="px-3 py-3 font-semibold text-gray-900">

@@ -9,7 +9,7 @@
 <body class="min-h-screen bg-gray-100 font-sans text-gray-800">
     <header class="bg-emerald-800 px-4 py-4 text-white">
         <div class="mx-auto flex max-w-7xl flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-            <h1 class="text-xl font-bold">Daily Staff Attendance</h1>
+            <h1 class="text-xl font-bold">Daily staff attendance</h1>
             <nav class="flex flex-wrap gap-2 text-xs">
                 <a class="rounded bg-cyan-700 px-3 py-2 hover:bg-cyan-600" href="{{ url_for('add_staff') }}">Add Staff</a>
                 <a class="rounded bg-emerald-700 px-3 py-2 hover:bg-emerald-600" href="{{ url_for('hr_payroll_report') }}">Payroll Report</a>
@@ -24,7 +24,7 @@
     {% endwith %}
     <main class="mx-auto max-w-7xl px-4 py-6">
     <div class="bg-white p-6 rounded-lg shadow-md space-y-4">
-        <h1 class="text-2xl font-bold text-gray-800">Daily Attendance Logger</h1>
+        <h1 class="text-2xl font-bold text-gray-800">Daily attendance</h1>
         <form method="GET" class="mb-6 flex flex-wrap items-center gap-4 bg-gray-50 p-4 rounded-md">
             <label class="font-semibold text-gray-700">From date:
                 <input type="date" name="date" value="{{ selected_date }}" max="{{ max_date }}" required class="ml-2 border p-2 rounded-md">

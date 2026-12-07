@@ -40,7 +40,7 @@
     <!-- Action Buttons Bar (Hidden when printing) -->
     <div class="no-print mb-4 flex flex-wrap gap-3 items-center">
         <button onclick="window.print()" class="bg-emerald-700 hover:bg-emerald-800 text-white text-xs px-4 py-2 rounded font-sans font-semibold shadow transition flex items-center gap-1">
-            🖨️ Print {% if tx.status == 'Paid' %}Receipt{% elif tx.status == 'Void' %}Void Bill{% else %}Bill{% endif %}
+            Print {% if tx.status == 'Paid' %}Receipt{% elif tx.status == 'Void' %}Void Bill{% else %}Bill{% endif %}
         </button>
         <a href="/" class="bg-gray-200 hover:bg-gray-300 text-gray-800 text-xs px-4 py-2 rounded font-sans font-semibold shadow transition flex items-center gap-1">
             ← Back to Dashboard
@@ -86,20 +86,28 @@
         <div class="py-3 border-b border-gray-400 border-dashed space-y-1.5">
             <div class="flex justify-between">
                 <span class="text-gray-500">Customer:</span>
-                <span class="font-bold text-right">{{ tx.customer_name }}</span>
+                <span class="font-bold text-right">{{ tx.customer_display }}</span>
             </div>
             <div class="flex justify-between">
                 <span class="text-gray-500">Guests / pax:</span>
                 <span class="font-bold text-right">{{ tx.guest_pax or 1 }}</span>
             </div>
             {% if tx.lines %}
-            <div class="bg-indigo-50 p-1.5 rounded border border-indigo-100 space-y-1">
+            <div class="mt-1">
+                <div class="flex items-end border-b border-gray-400 pb-1 text-[9px] uppercase tracking-wide text-gray-500">
+                    <span class="flex-1">Item</span>
+                    <span class="text-right" style="width:78px">Amount</span>
+                </div>
                 {% for line in tx.lines %}
-                <div class="flex justify-between gap-3">
-                    <span class="font-bold text-indigo-900">{{ line.service_name }}{% if line.quantity > 1 %} × {{ line.quantity }}{% endif %}</span>
-                    <span class="font-bold text-indigo-900 text-right">KSh {{ "{:,.2f}".format(line.amount|float) }}</span>
+                <div class="py-1 border-b border-dotted border-gray-300">
+                    <div class="font-semibold text-gray-800 leading-tight">{{ line.service_name }}</div>
+                    <div class="flex justify-between text-[10px] text-gray-600 tabular-nums">
+                        <span>{{ "%g"|format(line.quantity|float) }} &times; {{ "{:,.2f}".format(line.unit_price|float) }}</span>
+                        <span class="font-bold text-gray-800">{{ "{:,.2f}".format(line.amount|float) }}</span>
+                    </div>
                 </div>
                 {% endfor %}
+                <p class="text-[9px] text-gray-500 text-right pt-1">Amounts in Kenya Shillings</p>
             </div>
             {% else %}
             <div class="flex justify-between bg-indigo-50 p-1.5 rounded border border-indigo-100">

@@ -45,11 +45,10 @@ node --version
 npm --version
 ```
 
-The interactive app now uses React for the operational overview, POS billing
-and payments, inventory and requisitions, procurement, asset transfers,
-administration and service pricing, attendance, and operational/HR analytics.
-Flask continues to own authentication, permissions, validation, and all
-business writes. Print-ready invoices, LPOs, vouchers, transfer slips, and
+The app uses React for the operational overview, POS billing and payments,
+inventory and requisitions, procurement, asset transfers, administration and
+service pricing, attendance, and operational and HR analytics. Flask handles
+authentication, permissions, validation, and all business writes. Print-ready invoices, LPOs, vouchers, transfer slips, and
 CSV/Excel downloads remain server-generated documents.
 
 Install frontend packages and start the app during development in two terminals:

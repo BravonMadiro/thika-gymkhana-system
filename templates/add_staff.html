@@ -10,7 +10,7 @@
     <header class="bg-emerald-800 px-4 py-4 text-white">
         <div class="mx-auto flex max-w-3xl flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
             <div>
-                <h1 class="text-xl font-bold">Add Employee</h1>
+                <h1 class="text-xl font-bold">Register staff member</h1>
                 <p class="text-xs text-emerald-200">Create an employee record for HR attendance</p>
             </div>
             <a class="rounded bg-emerald-700 px-3 py-2 text-xs hover:bg-emerald-600" href="{{ url_for('daily_attendance') }}">Back to Attendance</a>
@@ -34,7 +34,7 @@
                 <input class="mt-1 block w-full rounded border border-gray-300 p-2" type="text" name="department" value="{{ department }}" maxlength="120" required>
             </label>
             <p class="text-xs text-gray-500">The system assigns a unique staff ID automatically.</p>
-            <button class="rounded bg-emerald-700 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-800" type="submit">Add Employee</button>
+            <button class="rounded bg-emerald-700 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-800" type="submit">Register staff member</button>
         </form>
     </main>
 </body>

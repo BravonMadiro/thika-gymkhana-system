@@ -30,7 +30,6 @@ if os.environ.get('APP_ENV', 'development').lower() == 'production' and not conf
     raise RuntimeError("FLASK_SECRET_KEY must be configured in production.")
 app.secret_key = configured_secret_key or secrets.token_hex(32)
 
-# Configure SQLite Database
 os.makedirs('instance', exist_ok=True)
 app.config['SQLALCHEMY_DATABASE_URI'] = os.environ.get(
     'DATABASE_URL',
@@ -130,7 +129,15 @@ def record_stock_movement(
     db.session.add(movement)
     return movement
 
-# --- DATABASE MODELS ---
+def clean_customer_name(value):
+    """Strip the pax suffix that older bills baked into the customer name."""
+    if not value:
+        return value
+    return re.sub(
+        r'\s*\(\s*\d+\s*pax\s*\)\s*$', '', str(value), flags=re.IGNORECASE
+    ).strip()
+
+
 class User(db.Model):
     __tablename__ = 'users'
     username = db.Column(db.String(64), primary_key=True)
@@ -173,6 +180,11 @@ class Transaction(db.Model):
         'TransactionLine', back_populates='transaction',
         cascade='all, delete-orphan'
     )
+
+    @property
+    def customer_display(self):
+        """The customer name without a pax suffix, for bills and receipts."""
+        return clean_customer_name(self.customer_name)
 
 class TransactionLine(db.Model):
     __tablename__ = 'transaction_lines'
@@ -778,7 +790,143 @@ class Attendance(db.Model):
     is_holiday_work = db.Column(db.Boolean, nullable=False, default=False)
     notes = db.Column(db.Text, nullable=True)
 
-# --- DATABASE INITIALIZATION & SEEDING ---
+def backfill_fixed_assets():
+    """Create asset records for dispatches that never got one.
+
+    Covers items still out, items already returned, and items recorded as
+    damaged or lost, so the register is complete and a recovery can price an
+    item at what it was worth rather than what it cost.
+    """
+    existing_tags = {asset.asset_tag for asset in FixedAsset.query.all()}
+    linked_tracking_ids = {
+        asset.asset_tracking_id
+        for asset in FixedAsset.query.filter(
+            FixedAsset.asset_tracking_id.isnot(None)
+        ).all()
+    }
+    today = datetime.now().date()
+    tag_sequence = 1
+    created = 0
+    for tracking in AssetTracking.query.all():
+        if tracking.id in linked_tracking_ids:
+            continue
+        item = tracking.item
+        if not item:
+            continue
+        cost = (
+            Decimal(str(tracking.unit_cost_at_issue))
+            if tracking.unit_cost_at_issue is not None
+            else item_unit_cost(item)
+        )
+        if cost is None or not cost.is_finite() or cost <= 0:
+            continue
+        total_cost = (cost * tracking.quantity).quantize(
+            Decimal('0.01'), rounding=ROUND_HALF_UP
+        )
+        if (
+            total_cost <= 0
+            or total_cost < FIXED_ASSET_CAPITALIZATION_THRESHOLD
+        ):
+            continue
+
+        transfer_line = TransferItem.query.filter_by(
+            asset_tracking_id=tracking.id
+        ).first()
+        transfer = (
+            db.session.get(AssetTransfer, tracking.transfer_id)
+            if tracking.transfer_id else None
+        )
+        acquisition_date = None
+        if tracking.borrowed_at:
+            acquisition_date = tracking.borrowed_at.date()
+        elif transfer and transfer.date_sent:
+            try:
+                acquisition_date = datetime.strptime(
+                    transfer.date_sent[:10], '%Y-%m-%d'
+                ).date()
+            except ValueError:
+                acquisition_date = None
+        acquisition_date = acquisition_date or today
+
+        while f"FA{tag_sequence:05d}" in existing_tags:
+            tag_sequence += 1
+        asset_tag = f"FA{tag_sequence:05d}"
+        existing_tags.add(asset_tag)
+        category = (
+            item.category
+            if item.category in FIXED_ASSET_CATEGORIES else 'Other'
+        )
+        useful_life = FIXED_ASSET_DEFAULT_LIVES.get(category, 60)
+        asset = FixedAsset(
+            asset_tag=asset_tag,
+            name=item.name,
+            category=category,
+            subcategory=item.subcategory,
+            inventory_item_id=item.id,
+            department_id=tracking.department_id,
+            custodian=tracking.borrower_name,
+            acquisition_date=acquisition_date,
+            acquisition_cost=total_cost,
+            quantity=tracking.quantity,
+            salvage_value=Decimal('0.00'),
+            useful_life_months=useful_life,
+            depreciation_method='STRAIGHT_LINE',
+            accumulated_depreciation=Decimal('0.00'),
+            status='IN_USE',
+            is_capitalized=True,
+            capitalized_at=tracking.borrowed_at or datetime.utcnow(),
+            asset_tracking_id=tracking.id,
+            transfer_item_id=transfer_line.id if transfer_line else None,
+            created_by='system-backfill'
+        )
+
+        # Bring the book value up to date so a recovery charges what the item
+        # is worth now. Depreciation starts the month after acquisition.
+        months = max(
+            0,
+            (today.year - acquisition_date.year) * 12
+            + (today.month - acquisition_date.month) - 1
+        )
+        months = min(months, useful_life)
+        if months:
+            amount = min(
+                asset.monthly_depreciation * months, asset.depreciable_base
+            )
+            if amount > 0:
+                asset.accumulated_depreciation = amount
+                last_index = acquisition_date.month - 1 + months
+                asset.last_depreciated_period = (
+                    f"{acquisition_date.year + last_index // 12:04d}-"
+                    f"{last_index % 12 + 1:02d}"
+                )
+
+        returned_at = (
+            tracking.returned_at or tracking.borrowed_at or datetime.utcnow()
+        )
+        if tracking.status == 'DAMAGED_LOST':
+            quantity = Decimal(str(asset.quantity or 1))
+            affected = (
+                Decimal(str(transfer_line.damaged))
+                + Decimal(str(transfer_line.missing))
+                if transfer_line else quantity
+            )
+            if affected > 0:
+                asset.recovery_basis = (
+                    asset.net_book_value / quantity * affected
+                ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            asset.status = 'LOST'
+            asset.is_capitalized = False
+            asset.decapitalized_at = returned_at
+        elif tracking.status != 'OUT':
+            asset.status = 'IN_STORE'
+            asset.is_capitalized = False
+            asset.decapitalized_at = returned_at
+
+        db.session.add(asset)
+        linked_tracking_ids.add(tracking.id)
+        created += 1
+    return created
+
 def init_db():
     with app.app_context():
         db.create_all()
@@ -1091,79 +1239,7 @@ def init_db():
                         notes='Legacy recovery settlement migrated',
                         recorded_by=expense.fulfilled_by or expense.logged_by
                     ))
-            # Capitalise durable assets already placed in service before
-            # automatic capitalisation was introduced.
-            existing_tags = {
-                asset.asset_tag for asset in FixedAsset.query.all()
-            }
-            fixed_asset_tracking_ids = {
-                asset.asset_tracking_id
-                for asset in FixedAsset.query.filter(
-                    FixedAsset.asset_tracking_id.isnot(None)
-                ).all()
-            }
-            tag_sequence = 1
-            for tracking in AssetTracking.query.filter_by(status='OUT').all():
-                if tracking.id in fixed_asset_tracking_ids:
-                    continue
-                item = tracking.item
-                if not item:
-                    continue
-                cost = (
-                    Decimal(str(tracking.unit_cost_at_issue))
-                    if tracking.unit_cost_at_issue is not None
-                    else item_unit_cost(item)
-                )
-                if cost is None or not cost.is_finite() or cost <= 0:
-                    continue
-                total_cost = (cost * tracking.quantity).quantize(
-                    Decimal('0.01'), rounding=ROUND_HALF_UP
-                )
-                if (
-                    total_cost <= 0
-                    or total_cost < FIXED_ASSET_CAPITALIZATION_THRESHOLD
-                ):
-                    continue
-                while f"FA{tag_sequence:05d}" in existing_tags:
-                    tag_sequence += 1
-                asset_tag = f"FA{tag_sequence:05d}"
-                existing_tags.add(asset_tag)
-                category = (
-                    item.category
-                    if item.category in FIXED_ASSET_CATEGORIES else 'Other'
-                )
-                transfer_line = TransferItem.query.filter_by(
-                    asset_tracking_id=tracking.id
-                ).first()
-                db.session.add(FixedAsset(
-                    asset_tag=asset_tag,
-                    name=item.name,
-                    category=category,
-                    subcategory=item.subcategory,
-                    inventory_item_id=item.id,
-                    department_id=tracking.department_id,
-                    custodian=tracking.borrower_name,
-                    acquisition_date=(
-                        tracking.borrowed_at.date()
-                        if tracking.borrowed_at else datetime.now().date()
-                    ),
-                    acquisition_cost=total_cost,
-                    quantity=tracking.quantity,
-                    salvage_value=Decimal('0.00'),
-                    useful_life_months=FIXED_ASSET_DEFAULT_LIVES.get(
-                        category, 60
-                    ),
-                    depreciation_method='STRAIGHT_LINE',
-                    accumulated_depreciation=Decimal('0.00'),
-                    status='IN_USE',
-                    is_capitalized=True,
-                    capitalized_at=tracking.borrowed_at or datetime.utcnow(),
-                    asset_tracking_id=tracking.id,
-                    transfer_item_id=(
-                        transfer_line.id if transfer_line else None
-                    ),
-                    created_by='system-backfill'
-                ))
+            backfill_fixed_assets()
             location_id = default_location.id
             for item in InventoryItem.query.filter(
                 InventoryItem.location_id.is_(None)
@@ -1214,6 +1290,26 @@ def init_db():
                 expense.due_date = (
                     invoice_date + timedelta(days=max(terms or 30, 0))
                 ).isoformat()
+            # Bills used to store the party size inside the customer name.
+            for bill in Transaction.query.all():
+                cleaned = clean_customer_name(bill.customer_name)
+                if cleaned != bill.customer_name:
+                    bill.customer_name = cleaned
+            # A transfer whose recovery is already closed should not stay in
+            # custody waiting for a reconciliation that can no longer happen.
+            for receivable in RecoveryReceivable.query.filter(
+                RecoveryReceivable.transfer_id.isnot(None),
+                RecoveryReceivable.status.in_({'SETTLED', 'WRITTEN_OFF'})
+            ).all():
+                transfer = db.session.get(
+                    AssetTransfer, receivable.transfer_id
+                )
+                if not transfer or transfer.status != 'Discrepancy':
+                    continue
+                transfer.status = (
+                    'Resolved & Paid'
+                    if receivable.status == 'SETTLED' else 'Resolved'
+                )
             db.session.commit()
         except SQLAlchemyError:
             db.session.rollback()
@@ -1242,7 +1338,6 @@ def init_db():
                     service.account_number = account_number
             db.session.commit()
 
-        # Seed initial admin if specified and user table is empty
         if not User.query.first():
             initial_password = os.environ.get('INITIAL_ADMIN_PASSWORD')
             if initial_password:
@@ -1267,7 +1362,6 @@ def init_db():
 
 init_db()
 
-# --- HELPER FUNCTIONS ---
 def generate_prefixed_id(doc_type, category_name=None, existing_records=None):
     doc_type_upper = doc_type.upper().strip()
 
@@ -1755,7 +1849,6 @@ def serialize_fixed_asset(asset):
         'created_by': asset.created_by
     }
 
-# --- AUTH ROUTES ---
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     if request.method == 'GET' and 'user' in session:
@@ -1796,7 +1889,6 @@ def logout():
     flash("You have been logged out.", "success")
     return redirect(url_for('login'))
 
-# --- MAIN POS & BILLING ROUTES ---
 @app.route('/')
 def index():
     if 'user' not in session:
@@ -1834,11 +1926,10 @@ def index():
         matches_status = (selected_status == 'all') or (selected_status == status_val)
         
         if matches_search and matches_cashier and matches_status:
-            # Convert to dictionary or format for template compatibility
             filtered_transactions.append({
                 'id': t.id,
                 'date': t.date,
-                'customer_name': t.customer_name,
+                'customer_name': t.customer_display,
                 'category': t.category,
                 'pax': t.pax,
                 'amount': t.amount,
@@ -2216,7 +2307,6 @@ def create_bill():
     )
     new_id = generate_prefixed_id('SERVICE_BILL', lines_data[0]['service_name'])
     total_pax = sum(line['quantity'] for line in lines_data)
-    display_name = f"{customer_name} ({guest_pax} Pax)" if guest_pax > 1 else customer_name
 
     for item_id, quantity in required_stock.items():
         item = db.session.get(InventoryItem, item_id)
@@ -2246,7 +2336,7 @@ def create_bill():
     new_tx = Transaction(
         id=new_id,
         date=datetime.now().strftime('%Y-%m-%d %H:%M'),
-        customer_name=display_name,
+        customer_name=customer_name,
         category=category,
         pax=total_pax,
         guest_pax=guest_pax,
@@ -2382,7 +2472,6 @@ def confirm_payment(tx_id):
     
     return redirect(url_for('index', date=tx.date[:10]))
 
-# --- ADMIN PANEL & USER MANAGEMENT ---
 @app.route('/admin')
 def admin_panel():
     if 'user' not in session or session.get('role') != 'admin':
@@ -2944,7 +3033,6 @@ def import_legacy_bills_bulk():
         'errors': errors
     }
 
-# --- INVENTORY ROUTES ---
 @app.route('/inventory', methods=['GET'])
 def inventory_dashboard():
     if 'user' not in session:
@@ -3039,7 +3127,7 @@ def api_bootstrap():
         'transactions': [{
             'id': transaction.id,
             'date': transaction.date,
-            'customer_name': transaction.customer_name,
+            'customer_name': transaction.customer_display,
             'category': transaction.category,
             'guest_pax': transaction.guest_pax,
             'service_summary': (
@@ -4117,7 +4205,7 @@ def api_portal(section):
             'bills': [{
                 'id': bill.id,
                 'date': bill.date,
-                'customer_name': bill.customer_name,
+                'customer_name': bill.customer_display,
                 'category': bill.category,
                 'service_summary': ', '.join(
                     f"{line.service_name} x{line.quantity}"
@@ -4157,7 +4245,7 @@ def api_portal(section):
             'bills': [{
                 'id': bill.id,
                 'date': bill.date,
-                'customer_name': bill.customer_name,
+                'customer_name': bill.customer_display,
                 'category': bill.category,
                 'amount': bill.amount,
                 'payment_method': display_payment_method(
@@ -4594,7 +4682,7 @@ def api_portal(section):
             'transactions': [{
                 'id': transaction.id,
                 'date': transaction.date,
-                'customer_name': transaction.customer_name,
+                'customer_name': transaction.customer_display,
                 'category': transaction.category,
                 'service_summary': ', '.join(
                     f"{line.service_name} x{line.quantity}"
@@ -4891,7 +4979,7 @@ def api_portal(section):
         transfers = []
         today = datetime.now().date()
         recovery_by_transfer = {
-            receivable.transfer_id: receivable.id
+            receivable.transfer_id: receivable.reference
             for receivable in RecoveryReceivable.query.filter(
                 RecoveryReceivable.transfer_id.isnot(None)
             ).all()
@@ -4922,7 +5010,7 @@ def api_portal(section):
                 'status': transfer.status,
                 'discrepancy_notes': transfer.discrepancy_notes,
                 'recovery_bill_id': transfer.recovery_bill_id,
-                'recovery_receivable_id': recovery_by_transfer.get(transfer.id),
+                'recovery_receivable_reference': recovery_by_transfer.get(transfer.id),
                 'is_overdue': overdue,
                 'items': [{
                     'item_id': item.item_id,
@@ -5014,7 +5102,7 @@ def api_portal(section):
                 'is_active': location.is_active
             } for location in InventoryLocation.query.order_by(InventoryLocation.name).all()],
             'today': datetime.now().date().isoformat(),
-            'active_count': sum(transfer['status'] == 'Active' for transfer in transfers),
+            'active_count': sum(transfer['status'] in {'Active', 'Discrepancy'} for transfer in transfers),
             'overdue_count': sum(transfer['is_overdue'] for transfer in transfers),
             'discrepancy_count': sum(transfer['status'] == 'Discrepancy' for transfer in transfers)
         }
@@ -5180,7 +5268,7 @@ def api_portal(section):
                 'transactions': [{
                     'id': transaction.id,
                     'date': transaction.date,
-                    'customer_name': transaction.customer_name,
+                    'customer_name': transaction.customer_display,
                     'amount': str(amount),
                     'status': transaction.status,
                     'payment_method': display_payment_method(
@@ -5241,7 +5329,7 @@ def api_portal(section):
             'transactions': [{
                 'id': transaction.id,
                 'date': transaction.date,
-                'customer_name': transaction.customer_name,
+                'customer_name': transaction.customer_display,
                 'category': transaction.category,
                 'service_summary': ', '.join(
                     f"{service_name} x{quantity}"
@@ -5254,7 +5342,7 @@ def api_portal(section):
                     transaction.payment_method
                 ),
                 'reference': transaction.reference,
-                'pax': transaction.pax
+                'pax': transaction.guest_pax or 1
             } for transaction in transactions if transaction.id in report_ids]
         }
 
@@ -5924,7 +6012,6 @@ def adjust_inventory_stock():
     )
     return redirect(url_for('inventory_dashboard'))
 
-# --- TRACK 1: CONSUMABLE STORE REQUISITIONS ---
 @app.route('/store/request', methods=['POST'])
 def submit_requisition():
     if 'user' not in session:
@@ -5989,7 +6076,7 @@ def approve_and_issue_requisition(req_id):
         return redirect(url_for('inventory_dashboard'))
     if req.quantity > item.current_stock:
         flash(
-            f"Cannot issue. Insufficient stock! Available: {item.current_stock}",
+            f"Cannot issue. Only {item.current_stock} available.",
             "error"
         )
         return redirect(url_for('inventory_dashboard'))
@@ -6070,7 +6157,6 @@ def reject_requisition(req_id):
     flash(f"Requisition #{req_id} rejected.", "success")
     return redirect(url_for('inventory_dashboard'))
 
-# --- TRACK 2: DURABLE ASSET TRANSFER & RECOVERY WORKFLOW ---
 @app.route('/assets/transfer', methods=['POST'])
 def transfer_asset():
     if 'user' not in session or session.get('role') != 'admin':
@@ -6347,7 +6433,6 @@ def create_asset_recovery_bill(track_id):
     )
     return redirect(url_for('recovery_receivables_panel'))
 
-# --- EXPENSES & LPO ROUTES ---
 @app.route('/bills')
 def bill_search_panel():
     if 'user' not in session:
@@ -7733,7 +7818,6 @@ def view_cash_voucher(exp_id):
         return redirect(url_for('expenses_panel'))
     return render_template('cash_voucher.html', expense=exp)
 
-# --- ASSET TRANSFERS ROUTES ---
 @app.route('/transfers')
 def transfers_panel():
     if 'user' not in session:
@@ -7808,7 +7892,7 @@ def transfers_panel():
             is_consumable=False
         ).order_by(InventoryItem.name.asc()).all(),
         departments=Department.query.order_by(Department.name.asc()).all(),
-        active_count=sum(1 for t in transfer_views if t.status == 'Active'),
+        active_count=sum(1 for t in transfer_views if t.status in {'Active', 'Discrepancy'}),
         overdue_count=overdue_count,
         discrepancy_count=discrepancy_count,
         users=get_users(),
@@ -8131,6 +8215,20 @@ def build_transfer_recovery(transfer):
     )
     return receivable, None
 
+def resolve_transfer_recovery(receivable, new_status):
+    """Release the parent transfer from custody once its recovery is closed."""
+    if not receivable.transfer_id:
+        return False
+    updated = db.session.execute(
+        update(AssetTransfer)
+        .where(
+            AssetTransfer.id == receivable.transfer_id,
+            AssetTransfer.status == 'Discrepancy'
+        )
+        .values(status=new_status)
+    )
+    return updated.rowcount == 1
+
 @app.route('/return_transfer/<transfer_id>', methods=['POST'])
 def return_transfer(transfer_id):
     if 'user' not in session or session.get('role') != 'admin':
@@ -8138,7 +8236,7 @@ def return_transfer(transfer_id):
     transfer = AssetTransfer.query.get(transfer_id)
     if not transfer:
         return "Transfer not found", 404
-    if transfer.status in {'Fully Returned', 'Resolved & Paid'} or (
+    if transfer.status in {'Fully Returned', 'Resolved & Paid', 'Resolved'} or (
         transfer.status == 'Discrepancy' and (
             transfer.recovery_bill_id
             or RecoveryReceivable.query.filter_by(
@@ -8359,85 +8457,10 @@ def create_recovery_bill(transfer_id):
         )
         return redirect(url_for('transfers_panel'))
 
-    lines = TransferItem.query.filter_by(transfer_id=transfer.id).all()
-    discrepant = [
-        line for line in lines if line.damaged + line.missing > 0
-    ]
-    if not discrepant:
-        flash("This transfer has no damaged or missing items to recover.", "error")
+    receivable, recovery_error = build_transfer_recovery(transfer)
+    if not receivable:
+        flash(recovery_error or "The recovery could not be created.", "error")
         return redirect(url_for('transfers_panel'))
-
-    total_amount = Decimal('0.00')
-    description_parts = []
-    used_nbv = True
-    first_fixed_asset_id = None
-    for line in discrepant:
-        fixed_asset = None
-        if line.asset_tracking_id:
-            fixed_asset = FixedAsset.query.filter_by(
-                asset_tracking_id=line.asset_tracking_id
-            ).first()
-        if not fixed_asset:
-            fixed_asset = FixedAsset.query.filter_by(
-                transfer_item_id=line.id
-            ).first()
-        affected = line.damaged + line.missing
-        if (
-            fixed_asset and fixed_asset.recovery_basis is not None
-            and Decimal(str(fixed_asset.recovery_basis)) > 0
-        ):
-            line_amount = Decimal(str(fixed_asset.recovery_basis)).quantize(
-                Decimal('0.01'), rounding=ROUND_HALF_UP
-            )
-            if first_fixed_asset_id is None:
-                first_fixed_asset_id = fixed_asset.id
-        else:
-            used_nbv = False
-            unit_cost = (
-                Decimal(line.unit_cost_at_issue)
-                if line.unit_cost_at_issue is not None else None
-            )
-            if unit_cost is None and line.asset_tracking_id:
-                tracking = db.session.get(AssetTracking, line.asset_tracking_id)
-                if tracking and tracking.unit_cost_at_issue is not None:
-                    unit_cost = Decimal(tracking.unit_cost_at_issue)
-            if unit_cost is None:
-                unit_cost = item_unit_cost(line.inventory_item)
-            if unit_cost is None or unit_cost <= 0:
-                flash(
-                    f"Set a valid unit cost for {line.name} before creating recovery.",
-                    "error"
-                )
-                return redirect(url_for('transfers_panel'))
-            line_amount = (
-                unit_cost * affected
-            ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-        total_amount += line_amount
-        if total_amount > Decimal('999999999.99'):
-            flash("The recovery estimate is outside the supported amount range.", "error")
-            return redirect(url_for('transfers_panel'))
-        description_parts.append(f"{line.name} x{affected}")
-
-    reference = generate_prefixed_id('RECOVERY_RECEIVABLE')
-    issue_date = datetime.now().date()
-    receivable = RecoveryReceivable(
-        reference=reference,
-        transfer_id=transfer.id,
-        fixed_asset_id=first_fixed_asset_id,
-        borrower_name=transfer.custodian,
-        department_id=transfer.department_id,
-        description=(
-            f"Asset recovery for transfer {transfer.id}: "
-            + ", ".join(description_parts)
-        )[:500],
-        basis='NBV' if used_nbv else 'ISSUE_COST',
-        amount=total_amount,
-        amount_settled=Decimal('0.00'),
-        issue_date=issue_date,
-        due_date=issue_date + timedelta(days=30),
-        status='OPEN',
-        created_by=session.get('user')
-    )
     try:
         db.session.add(receivable)
         db.session.commit()
@@ -8446,7 +8469,8 @@ def create_recovery_bill(transfer_id):
         flash("A recovery receivable already exists for this transfer.", "error")
         return redirect(url_for('transfers_panel'))
     flash(
-        f"Recovery receivable {reference} raised for {transfer.custodian}.",
+        f"Recovery receivable {receivable.reference} raised for "
+        f"{transfer.custodian}.",
         "success"
     )
     return redirect(url_for('recovery_receivables_panel'))
@@ -8532,6 +8556,8 @@ def settle_recovery_receivable(receivable_id):
         notes=notes or None,
         recorded_by=session.get('user')
     ))
+    if new_status == 'SETTLED':
+        resolve_transfer_recovery(receivable, 'Resolved & Paid')
     db.session.commit()
     flash(
         f"Settlement of {amount:,.2f} recorded against {receivable.reference}.",
@@ -8557,6 +8583,7 @@ def write_off_recovery_receivable(receivable_id):
     receivable.written_off_at = datetime.utcnow()
     receivable.written_off_by = session.get('user')
     receivable.write_off_reason = reason
+    resolve_transfer_recovery(receivable, 'Resolved')
     db.session.commit()
     flash(f"Recovery receivable {receivable.reference} written off.", "success")
     return redirect(url_for('recovery_receivables_panel'))
@@ -8666,7 +8693,6 @@ def export_recovery_receivables_csv():
         }
     )
 
-# --- HR & ATTENDANCE ROUTES ---
 @app.route('/hr/attendance', methods=['GET', 'POST'])
 def daily_attendance():
     if 'user' not in session:
@@ -8697,7 +8723,7 @@ def daily_attendance():
             flash("Enter a valid end date in YYYY-MM-DD format.", "error")
             return redirect(url_for('daily_attendance', date=selected_date))
         if selected_date > max_date or end_date > max_date:
-            flash("You cannot mark attendance for future dates!", "error")
+            flash("Attendance cannot be recorded for a future date.", "error")
             return redirect(url_for('daily_attendance', date=max_date))
         start_day = datetime.strptime(selected_date, '%Y-%m-%d').date()
         end_day = datetime.strptime(end_date, '%Y-%m-%d').date()
@@ -8788,7 +8814,7 @@ def daily_attendance():
                 'daily_attendance', date=selected_date, end_date=end_date
             ))
         flash(
-            f"Attendance for {selected_date} through {end_date} saved successfully!",
+            f"Attendance saved for {selected_date} through {end_date}.",
             "success"
         )
         return redirect(url_for(
@@ -8837,7 +8863,7 @@ def add_staff():
             new_id = f"STF{count:03d}"
             db.session.add(Staff(id=new_id, name=name, department=department))
             db.session.commit()
-            flash(f"Staff member {name} added successfully!", "success")
+            flash(f"Staff member {name} added.", "success")
             return redirect(url_for('daily_attendance'))
     if os.path.isfile(os.path.join(app.static_folder, 'react', 'assets', 'index.js')):
         return render_template('react_app.html')
@@ -9082,7 +9108,6 @@ def export_staff_ledger_csv(staff_id):
 def export_staff_ledger_xls(staff_id):
     return staff_ledger_export(staff_id, spreadsheet=True)
 
-# --- CSV & EXPORT ROUTES ---
 @app.route('/export_csv')
 def export_csv():
     if 'user' not in session:

@@ -6,12 +6,12 @@
     <meta charset="UTF-8" />
     <meta name="color-scheme" content="light" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="{{ '#123D2E' if not initial_identity.authenticated else '#F3EEE3' }}" />
+    <meta name="theme-color" content="{{ '#101C2E' if not initial_identity.authenticated else '#F4F6F0' }}" />
     <title>Thika Gymkhana Club</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <style>
-      html, body { background: {{ 'radial-gradient(circle at 20% 5%, #1E5A45, #123D2E 52%, #071A14)' if not initial_identity.authenticated else '#F3EEE3' }}; }
+      html, body { background: {{ 'linear-gradient(145deg, #0B1526 0%, #101C2E 55%, #18316B 100%)' if not initial_identity.authenticated else '#F4F6F0' }}; }
     </style>
     <link rel="stylesheet" href="{{ url_for('static', filename='react/assets/index.css') }}" />
   </head>
