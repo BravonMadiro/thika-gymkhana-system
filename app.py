@@ -100,6 +100,9 @@ def enforce_security_and_session_state():
             display_name = user.name or user.username.capitalize()
             if session.get('display_name') != display_name:
                 session['display_name'] = display_name
+            if not user.is_active:
+                session.clear()
+                return
             auth_signature = session.get('auth_sig')
             if auth_signature is not None and not hmac.compare_digest(
                 str(auth_signature),
@@ -316,6 +319,9 @@ class User(db.Model):
     name = db.Column(db.String(120), nullable=False)
     password_hash = db.Column(db.String(255), nullable=False)
     role = db.Column(db.String(20), nullable=False, default='cashier')
+    is_active = db.Column(
+        db.Boolean, nullable=False, default=True, server_default='1'
+    )
 
 class Service(db.Model):
     __tablename__ = 'services'
@@ -1196,6 +1202,9 @@ def init_db():
     with app.app_context():
         db.create_all()
         migrations = {
+            'users': {
+                'is_active': 'BOOLEAN NOT NULL DEFAULT 1'
+            },
             'inventory_items': {
                 'is_consumable': 'BOOLEAN NOT NULL DEFAULT TRUE',
                 'subcategory': "VARCHAR(60) NOT NULL DEFAULT 'Other'",
@@ -2006,7 +2015,8 @@ def get_users():
     return {
         u.username: {
             'name': u.name,
-            'role': u.role
+            'role': u.role,
+            'is_active': u.is_active
         }
         for u in User.query.all()
     }
@@ -2307,7 +2317,8 @@ def serialize_fixed_asset(asset):
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     if request.method == 'GET' and 'user' in session:
-        if db.session.get(User, session.get('user')):
+        logged_in_user = db.session.get(User, session.get('user'))
+        if logged_in_user and logged_in_user.is_active:
             return redirect(url_for('index'))
         session.clear()
     if request.method == 'POST':
@@ -2324,7 +2335,11 @@ def login():
             password = ''
         
         user_rec = db.session.get(User, username) if username else None
-        if user_rec and check_password_hash(user_rec.password_hash, password):
+        if (
+            user_rec
+            and user_rec.is_active
+            and check_password_hash(user_rec.password_hash, password)
+        ):
             session.clear()
             session['user'] = username
             session['role'] = user_rec.role
@@ -3002,7 +3017,12 @@ def update_user(username):
     if new_username != username and db.session.get(User, new_username):
         flash(f"User '{new_username}' already exists.", "error")
         return redirect(url_for('admin_panel'))
-    if user.role == 'admin' and role != 'admin' and User.query.filter_by(role='admin').count() <= 1:
+    if (
+        user.is_active
+        and user.role == 'admin'
+        and role != 'admin'
+        and User.query.filter_by(role='admin', is_active=True).count() <= 1
+    ):
         flash("The last administrator cannot be changed to a cashier.", "error")
         return redirect(url_for('admin_panel'))
 
@@ -3231,6 +3251,59 @@ def add_user():
             flash(f"User '{username}' created.", "success")
     return redirect(url_for('admin_panel'))
 
+@app.route('/admin/users/<username>/deactivate', methods=['POST'])
+def deactivate_user(username):
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+    if username == session.get('user'):
+        flash("You cannot deactivate your own account.", "error")
+        return redirect(url_for('admin_panel'))
+
+    user = db.session.get(User, username)
+    if not user:
+        return "User not found", 404
+    if not user.is_active:
+        flash(f"User '{username}' is already inactive.", "error")
+        return redirect(url_for('admin_panel'))
+    if (
+        user.role == 'admin'
+        and User.query.filter_by(role='admin', is_active=True).count() <= 1
+    ):
+        flash("The last active administrator cannot be deactivated.", "error")
+        return redirect(url_for('admin_panel'))
+
+    user.is_active = False
+    log_audit_event(
+        'USER_DEACTIVATED', 'user', username,
+        f"User '{username}' deactivated by {session.get('user')}",
+        {'username': username, 'role': user.role}
+    )
+    db.session.commit()
+    flash(f"User '{username}' deactivated.", "success")
+    return redirect(url_for('admin_panel'))
+
+@app.route('/admin/users/<username>/reactivate', methods=['POST'])
+def reactivate_user(username):
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+
+    user = db.session.get(User, username)
+    if not user:
+        return "User not found", 404
+    if user.is_active:
+        flash(f"User '{username}' is already active.", "error")
+        return redirect(url_for('admin_panel'))
+
+    user.is_active = True
+    log_audit_event(
+        'USER_REACTIVATED', 'user', username,
+        f"User '{username}' reactivated by {session.get('user')}",
+        {'username': username, 'role': user.role}
+    )
+    db.session.commit()
+    flash(f"User '{username}' reactivated.", "success")
+    return redirect(url_for('admin_panel'))
+
 @app.route('/admin/users/<username>/delete', methods=['POST'])
 def delete_user(username):
     if 'user' not in session or session.get('role') != 'admin':
@@ -3240,8 +3313,12 @@ def delete_user(username):
     else:
         u = db.session.get(User, username)
         if u:
-            if u.role == 'admin' and User.query.filter_by(role='admin').count() <= 1:
-                flash("The last administrator account cannot be deleted.", "error")
+            if (
+                u.is_active
+                and u.role == 'admin'
+                and User.query.filter_by(role='admin', is_active=True).count() <= 1
+            ):
+                flash("The last active administrator account cannot be deleted.", "error")
             else:
                 log_audit_event(
                     'USER_DELETED', 'user', username,
@@ -5390,7 +5467,8 @@ def api_portal(section):
             'users': [{
                 'username': user.username,
                 'name': user.name,
-                'role': user.role
+                'role': user.role,
+                'is_active': bool(user.is_active)
             } for user in User.query.order_by(User.username).all()],
             'mpesa_paybill': get_setting('mpesa_paybill', PAYBILL_NUMBER),
             'services': [{

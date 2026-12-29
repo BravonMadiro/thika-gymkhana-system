@@ -160,6 +160,36 @@ class SecurityHardeningTests(unittest.TestCase):
             app_module.db.session.commit()
         self.assertEqual(cashier_client.get('/api/session').status_code, 401)
 
+    def test_user_can_be_deactivated_reactivated_and_cannot_login_while_inactive(self):
+        deactivated_login = self.app.test_client()
+        self.assertEqual(deactivated_login.post('/login', json={
+            'username': 'cashier',
+            'password': 'cashier-pass-123'
+        }).status_code, 200)
+
+        self.assertEqual(
+            self.client.post('/admin/users/cashier/deactivate').status_code,
+            302
+        )
+        with self.app.app_context():
+            cashier = app_module.db.session.get(app_module.User, 'cashier')
+            self.assertFalse(cashier.is_active)
+
+        self.assertEqual(deactivated_login.get('/api/session').status_code, 401)
+        inactive_login = self.app.test_client()
+        self.assertEqual(inactive_login.post('/login', json={
+            'username': 'cashier',
+            'password': 'cashier-pass-123'
+        }).status_code, 401)
+
+        self.assertEqual(
+            self.client.post('/admin/users/cashier/reactivate').status_code,
+            302
+        )
+        with self.app.app_context():
+            cashier = app_module.db.session.get(app_module.User, 'cashier')
+            self.assertTrue(cashier.is_active)
+
     def test_user_creation_validation_auditing_and_hash_non_disclosure(self):
         for payload in (
             {'username': 'blankpass', 'name': 'Blank Pass', 'password': '',

@@ -78,7 +78,7 @@
                         <section class="space-y-4 bg-gray-50 p-4 rounded border">
                             <div>
                                 <p class="font-bold text-gray-800">{{ u_info.get('name') or u_name }}</p>
-                                <p class="text-[10px] text-gray-500">Username: {{ u_name }} · Role: <span class="uppercase font-semibold text-emerald-700">{{ u_info.get('role', 'cashier') }}</span></p>
+                                <p class="text-[10px] text-gray-500">Username: {{ u_name }} · Role: <span class="uppercase font-semibold text-emerald-700">{{ u_info.get('role', 'cashier') }}</span> · Status: <span class="{% if u_info.get('is_active', true) %}text-emerald-700{% else %}text-red-700{% endif %} font-semibold">{{ 'Active' if u_info.get('is_active', true) else 'Inactive' }}</span></p>
                             </div>
                             <form action="{{ url_for('update_user', username=u_name) }}" method="POST" class="grid gap-3 sm:grid-cols-2">
                                 <div>
@@ -105,6 +105,17 @@
                                 <input id="password-{{ loop.index }}" type="password" name="password" required placeholder="New password" class="min-w-0 flex-1 border rounded p-2 text-sm bg-white">
                                 <button type="submit" class="bg-emerald-700 hover:bg-emerald-800 text-white px-3 py-2 rounded text-sm font-medium">Change Password</button>
                             </form>
+                            {% if u_info.get('is_active', true) %}
+                            <form action="{{ url_for('deactivate_user', username=u_name) }}" method="POST" onsubmit='return confirm({{ ("Deactivate the account for " ~ u_name ~ "?")|tojson }});'>
+                                <button type="submit" {% if u_name == user %}disabled{% endif %} class="bg-amber-700 hover:bg-amber-800 disabled:cursor-not-allowed disabled:opacity-50 text-white px-3 py-2 rounded text-sm font-medium">
+                                    {{ 'Cannot Deactivate Current Account' if u_name == user else 'Deactivate User' }}
+                                </button>
+                            </form>
+                            {% else %}
+                            <form action="{{ url_for('reactivate_user', username=u_name) }}" method="POST">
+                                <button type="submit" class="bg-emerald-700 hover:bg-emerald-800 text-white px-3 py-2 rounded text-sm font-medium">Reactivate User</button>
+                            </form>
+                            {% endif %}
                             <form action="{{ url_for('delete_user', username=u_name) }}" method="POST" onsubmit='return confirm({{ ("Delete the account for " ~ u_name ~ "?")|tojson }});'>
                                 <button type="submit" {% if u_name == user %}disabled{% endif %} class="bg-red-600 hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-50 text-white px-3 py-2 rounded text-sm font-medium">
                                     {{ 'Cannot Delete Current Account' if u_name == user else 'Delete User' }}
