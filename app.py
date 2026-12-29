@@ -1,34 +1,43 @@
 from flask import (
     Flask, render_template, request, redirect, url_for, Response, flash,
-    get_flashed_messages,
+    get_flashed_messages, abort,
     session, send_from_directory
 )
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import inspect, or_, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-import os
 import csv
+import hashlib
+import hmac
 import io
 import json
 import math
+import os
 import random
 import re
 import secrets
+import sqlite3
 import string
 import zipfile
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from urllib.parse import urlparse
 from xml.sax.saxutils import escape
 from werkzeug.utils import secure_filename
 from werkzeug.security import check_password_hash, generate_password_hash
 from openpyxl import Workbook, load_workbook
-from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
 
 app = Flask(__name__)
 configured_secret_key = os.environ.get('FLASK_SECRET_KEY')
 if os.environ.get('APP_ENV', 'development').lower() == 'production' and not configured_secret_key:
     raise RuntimeError("FLASK_SECRET_KEY must be configured in production.")
 app.secret_key = configured_secret_key or secrets.token_hex(32)
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+if os.environ.get('SESSION_COOKIE_SECURE', '0').lower() in {'1', 'true', 'yes'}:
+    app.config['SESSION_COOKIE_SECURE'] = True
 
 os.makedirs('instance', exist_ok=True)
 app.config['SQLALCHEMY_DATABASE_URI'] = os.environ.get(
@@ -39,9 +48,77 @@ app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 app.config['MAX_CONTENT_LENGTH'] = 10 * 1024 * 1024
 db = SQLAlchemy(app)
 
-UPLOAD_FOLDER = 'static/uploads'
+LEGACY_UPLOAD_FOLDER = 'static/uploads'
+UPLOAD_FOLDER = 'instance/uploads'
 ALLOWED_EXTENSIONS = {'pdf', 'png', 'jpg', 'jpeg'}
 app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+
+MAX_PASSWORD_LENGTH = 256
+
+
+def password_session_signature(password_hash):
+    key = app.secret_key
+    if isinstance(key, str):
+        key = key.encode('utf-8')
+    return hmac.new(
+        key, str(password_hash).encode('utf-8'), hashlib.sha256
+    ).hexdigest()
+
+
+def is_same_origin(url):
+    parsed = urlparse(url)
+    if not parsed.scheme or not parsed.netloc:
+        return False
+    origin = f"{parsed.scheme}://{parsed.netloc}".lower()
+    return origin == request.host_url.rstrip('/').lower()
+
+
+@app.before_request
+def enforce_security_and_session_state():
+    if request.path.startswith('/static/uploads'):
+        abort(404)
+
+    if request.method in {'POST', 'PUT', 'PATCH', 'DELETE'}:
+        origin = request.headers.get('Origin')
+        if origin is not None:
+            if origin == 'null' or not is_same_origin(origin):
+                abort(403)
+        else:
+            referer = request.headers.get('Referer')
+            if referer and not is_same_origin(referer):
+                abort(403)
+
+    if 'user' in session:
+        user = db.session.get(User, session.get('user'))
+        if user is None:
+            if User.query.limit(1).first() is not None:
+                session.clear()
+        else:
+            if session.get('role') != user.role:
+                session['role'] = user.role
+            display_name = user.name or user.username.capitalize()
+            if session.get('display_name') != display_name:
+                session['display_name'] = display_name
+            auth_signature = session.get('auth_sig')
+            if auth_signature is not None and not hmac.compare_digest(
+                str(auth_signature),
+                password_session_signature(user.password_hash)
+            ):
+                session.clear()
+
+
+@app.after_request
+def add_security_headers(response):
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    response.headers.setdefault('X-Frame-Options', 'DENY')
+    response.headers.setdefault('Referrer-Policy', 'same-origin')
+    response.headers.setdefault(
+        'Permissions-Policy', 'camera=(), microphone=(), geolocation=()'
+    )
+    if not request.path.startswith('/static/'):
+        response.headers.setdefault('Cache-Control', 'no-store')
+    return response
 
 PAYBILL_NUMBER = "123456"
 MPESA_PAYMENT_METHODS = {'M-Pesa', 'M-Pesa Paybill'}
@@ -1212,6 +1289,23 @@ def init_db():
                 'goods_receipt_id': 'VARCHAR(32)'
             }
         }
+        pending_columns = {}
+        with db.engine.connect() as connection:
+            for table, columns in migrations.items():
+                existing_columns = {
+                    column['name']
+                    for column in inspect(connection).get_columns(table)
+                }
+                missing = [
+                    column for column in columns
+                    if column not in existing_columns
+                ]
+                if missing:
+                    pending_columns[table] = missing
+        if pending_columns:
+            backup_path = backup_sqlite_database('before-migration')
+            if backup_path:
+                app.logger.info('Database backup created at %s', backup_path)
         with db.engine.begin() as connection:
             for table, columns in migrations.items():
                 existing_columns = {
@@ -1529,9 +1623,10 @@ def init_db():
         if not User.query.first():
             initial_password = os.environ.get('INITIAL_ADMIN_PASSWORD')
             if initial_password:
-                if len(initial_password) < 8:
+                if not 8 <= len(initial_password) <= MAX_PASSWORD_LENGTH:
                     raise RuntimeError(
-                        "INITIAL_ADMIN_PASSWORD must be at least 8 characters."
+                        "INITIAL_ADMIN_PASSWORD must be at least 8 characters "
+                        f"and no more than {MAX_PASSWORD_LENGTH} characters."
                     )
                 username = os.environ.get('INITIAL_ADMIN_USERNAME', 'admin').strip().lower()
                 name = os.environ.get('INITIAL_ADMIN_NAME', 'Administrator').strip()
@@ -1614,6 +1709,127 @@ def format_comma(value):
 
 def allowed_file(filename):
     return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+
+
+def validate_receipt_upload(upload):
+    """Return the safe extension when the uploaded bytes match their type."""
+    safe_name = secure_filename(upload.filename or '')
+    if not safe_name or '.' not in safe_name:
+        return None
+    extension = safe_name.rsplit('.', 1)[1].lower()
+    if extension not in ALLOWED_EXTENSIONS:
+        return None
+    stream = upload.stream
+    try:
+        position = stream.tell()
+    except (AttributeError, OSError):
+        position = 0
+    header = stream.read(16)
+    stream.seek(position)
+    signatures = {
+        'pdf': (b'%PDF',),
+        'png': (b'\x89PNG\r\n\x1a\n',),
+        'jpg': (b'\xff\xd8\xff',),
+        'jpeg': (b'\xff\xd8\xff',),
+    }
+    if not header or not header.startswith(signatures[extension]):
+        return None
+    return extension
+
+
+def validate_xlsx_archive(data, max_uncompressed=50 * 1024 * 1024, max_entries=250):
+    """Reject corrupt or zip-bomb Office workbooks before parsing them."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            entries = archive.infolist()
+            if len(entries) > max_entries:
+                raise ValueError('The workbook contains too many entries.')
+            if sum(entry.file_size for entry in entries) > max_uncompressed:
+                raise ValueError('The workbook expands beyond the safe size limit.')
+    except zipfile.BadZipFile:
+        raise ValueError('Upload a valid .xlsx workbook.')
+
+
+def sqlite_database_file():
+    try:
+        if db.engine.url.get_backend_name() != 'sqlite':
+            return None
+        path = db.engine.url.database
+    except Exception:
+        return None
+    if not path or path == ':memory:' or str(path).startswith('file:'):
+        return None
+    return os.path.abspath(path)
+
+
+def backup_sqlite_database(label='backup'):
+    """Create a consistent SQLite copy beside the live database."""
+    source_path = sqlite_database_file()
+    if not source_path or not os.path.isfile(source_path):
+        return None
+    backup_dir = os.path.join(os.path.dirname(source_path), 'backups')
+    os.makedirs(backup_dir, exist_ok=True)
+    try:
+        os.chmod(backup_dir, 0o700)
+    except OSError:
+        pass
+    safe_label = re.sub(r'[^a-z0-9-]+', '-', label.lower()).strip('-') or 'backup'
+    stem = os.path.splitext(os.path.basename(source_path))[0]
+    stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+    destination = os.path.join(
+        backup_dir, f'{stem}-{safe_label}-{stamp}.db'
+    )
+    counter = 1
+    while os.path.exists(destination):
+        destination = os.path.join(
+            backup_dir, f'{stem}-{safe_label}-{stamp}-{counter}.db'
+        )
+        counter += 1
+    source = sqlite3.connect(source_path, timeout=30)
+    target = sqlite3.connect(destination, timeout=30)
+    try:
+        source.backup(target)
+    except Exception:
+        target.close()
+        source.close()
+        try:
+            os.remove(destination)
+        except OSError:
+            pass
+        raise
+    target.close()
+    source.close()
+    try:
+        os.chmod(destination, 0o600)
+    except OSError:
+        pass
+    return destination
+
+
+def receipt_filename_is_safe(filename):
+    return bool(
+        filename and filename != 'N/A' and os.path.basename(filename) == filename
+        and filename not in {'.', '..'}
+    )
+
+
+def remove_receipt_files(filenames):
+    folders = {app.config['UPLOAD_FOLDER'], UPLOAD_FOLDER, LEGACY_UPLOAD_FOLDER}
+    removed = 0
+    for filename in filenames:
+        if not receipt_filename_is_safe(filename):
+            continue
+        for folder in folders:
+            path = os.path.join(folder, filename)
+            if not os.path.isfile(path):
+                continue
+            try:
+                os.remove(path)
+                removed += 1
+            except OSError:
+                app.logger.exception('Unable to remove receipt file %s', path)
+    return removed
+
 
 def spreadsheet_safe_cell(value):
     text = '' if value is None else str(value)
@@ -1790,11 +2006,17 @@ def get_users():
     return {
         u.username: {
             'name': u.name,
-            'password_hash': u.password_hash,
             'role': u.role
         }
         for u in User.query.all()
     }
+
+
+def is_valid_username(value):
+    return bool(
+        value and len(value) <= 64
+        and re.fullmatch(r'[a-z0-9][a-z0-9._-]*', value)
+    )
 
 def get_expenses():
     return Expense.query.filter(
@@ -2090,14 +2312,26 @@ def login():
         session.clear()
     if request.method == 'POST':
         credentials = request.get_json(silent=True) or request.form
-        username = credentials.get('username', '').strip().lower()
-        password = credentials.get('password', '')
+        raw_username = credentials.get('username', '')
+        raw_password = credentials.get('password', '')
+        username = (
+            raw_username.strip().lower()
+            if isinstance(raw_username, str) else ''
+        )
+        password = raw_password if isinstance(raw_password, str) else ''
+        if len(username) > 64 or len(password) > MAX_PASSWORD_LENGTH:
+            username = ''
+            password = ''
         
-        user_rec = User.query.get(username)
+        user_rec = db.session.get(User, username) if username else None
         if user_rec and check_password_hash(user_rec.password_hash, password):
+            session.clear()
             session['user'] = username
             session['role'] = user_rec.role
             session['display_name'] = user_rec.name or username.capitalize()
+            session['auth_sig'] = password_session_signature(
+                user_rec.password_hash
+            )
             if request.is_json:
                 return {
                     'authenticated': True,
@@ -2756,26 +2990,43 @@ def update_user(username):
     if 'user' not in session or session.get('role') != 'admin':
         return redirect(url_for('login'))
 
-    user = User.query.get(username)
+    user = db.session.get(User, username)
     new_username = request.form.get('username', '').strip().lower()
     name = request.form.get('name', '').strip()
     role = request.form.get('role', '')
     if not user:
         return "User not found", 404
-    if not new_username or len(new_username) > 64 or not name or len(name) > 120 or role not in {'admin', 'cashier'}:
+    if not is_valid_username(new_username) or not name or len(name) > 120 or role not in {'admin', 'cashier'}:
         flash("Enter a valid username, name, and role.", "error")
         return redirect(url_for('admin_panel'))
-    if new_username != username and User.query.get(new_username):
+    if new_username != username and db.session.get(User, new_username):
         flash(f"User '{new_username}' already exists.", "error")
         return redirect(url_for('admin_panel'))
     if user.role == 'admin' and role != 'admin' and User.query.filter_by(role='admin').count() <= 1:
         flash("The last administrator cannot be changed to a cashier.", "error")
         return redirect(url_for('admin_panel'))
 
+    previous_role = user.role
     user.username = new_username
     user.name = name
     user.role = role
-    db.session.commit()
+    log_audit_event(
+        'USER_UPDATED', 'user', new_username,
+        f"User '{username}' updated by {session.get('user')}",
+        {
+            'previous_username': username,
+            'username': new_username,
+            'name': name,
+            'role_before': previous_role,
+            'role_after': role
+        }
+    )
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        flash(f"User '{new_username}' already exists.", "error")
+        return redirect(url_for('admin_panel'))
     if session.get('user') == username:
         session['user'] = new_username
         session['role'] = role
@@ -2787,14 +3038,22 @@ def update_user(username):
 def change_user_password(username):
     if 'user' not in session or session.get('role') != 'admin':
         return redirect(url_for('login'))
-    user = User.query.get(username)
+    user = db.session.get(User, username)
     if not user:
         return "User not found", 404
     password = request.form.get('password', '')
-    if len(password) < 8:
-        flash("Password must be at least 8 characters long.", "error")
+    if not 8 <= len(password) <= MAX_PASSWORD_LENGTH:
+        flash(
+            "Password must be between 8 and "
+            f"{MAX_PASSWORD_LENGTH} characters long.",
+            "error"
+        )
         return redirect(url_for('admin_panel'))
     user.password_hash = generate_password_hash(password)
+    log_audit_event(
+        'USER_PASSWORD_RESET', 'user', username,
+        f"Password reset for '{username}' by {session.get('user')}"
+    )
     db.session.commit()
     flash(f"Password changed for '{username}'.", "success")
     return redirect(url_for('admin_panel'))
@@ -2936,13 +3195,40 @@ def add_user():
     password = request.form.get('password', '')
     role = request.form.get('role', 'cashier')
 
-    if User.query.get(username):
+    if not is_valid_username(username):
+        flash("Username must use lowercase letters, numbers, dots, dashes, or underscores.", "error")
+    elif not name or len(name) > 120:
+        flash("Enter a full name of 120 characters or fewer.", "error")
+    elif not 8 <= len(password) <= MAX_PASSWORD_LENGTH:
+        flash(
+            "Password must be between 8 and "
+            f"{MAX_PASSWORD_LENGTH} characters long.",
+            "error"
+        )
+    elif role not in {'admin', 'cashier'}:
+        flash("Choose a valid user role.", "error")
+    elif db.session.get(User, username):
         flash(f"User '{username}' already exists.", "error")
     else:
-        new_u = User(username=username, name=name, password_hash=generate_password_hash(password), role=role)
+        new_u = User(
+            username=username,
+            name=name,
+            password_hash=generate_password_hash(password),
+            role=role
+        )
         db.session.add(new_u)
-        db.session.commit()
-        flash(f"User '{username}' created.", "success")
+        log_audit_event(
+            'USER_CREATED', 'user', username,
+            f"User '{username}' created by {session.get('user')}",
+            {'username': username, 'name': name, 'role': role}
+        )
+        try:
+            db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+            flash(f"User '{username}' already exists.", "error")
+        else:
+            flash(f"User '{username}' created.", "success")
     return redirect(url_for('admin_panel'))
 
 @app.route('/admin/users/<username>/delete', methods=['POST'])
@@ -2952,11 +3238,16 @@ def delete_user(username):
     if username == session.get('user'):
         flash("You cannot delete your own account.", "error")
     else:
-        u = User.query.get(username)
+        u = db.session.get(User, username)
         if u:
             if u.role == 'admin' and User.query.filter_by(role='admin').count() <= 1:
                 flash("The last administrator account cannot be deleted.", "error")
             else:
+                log_audit_event(
+                    'USER_DELETED', 'user', username,
+                    f"User '{username}' deleted by {session.get('user')}",
+                    {'username': username, 'role': u.role}
+                )
                 db.session.delete(u)
                 db.session.commit()
                 flash(f"User '{username}' deleted.", "success")
@@ -2975,6 +3266,25 @@ def clear_operational_data():
     ):
         flash("Operational data was not cleared. The administrator password is incorrect.", "error")
         return redirect(url_for('admin_panel'))
+
+    try:
+        backup_path = backup_sqlite_database('before-clear')
+    except (OSError, sqlite3.Error):
+        app.logger.exception('Could not back up the database before clearing data')
+        flash(
+            "Operational data was not cleared because a safety backup could not be created.",
+            "error"
+        )
+        return redirect(url_for('admin_panel'))
+
+    receipt_files = {
+        filename
+        for filename in (
+            [payment.receipt_file for payment in PaymentHistory.query.all()]
+            + [expense.receipt_file for expense in Expense.query.all()]
+        )
+        if receipt_filename_is_safe(filename)
+    }
 
     deletion_order = [
         ('inventory import batches', InventoryImportBatch),
@@ -3013,7 +3323,13 @@ def clear_operational_data():
             "Operational data cleared: " + (
                 ", ".join(deleted_counts) or "no operational records were present"
             ),
-            {'deleted_counts': deleted_counts}
+            {
+                'deleted_counts': deleted_counts,
+                'receipt_files_removed': len(receipt_files),
+                'backup_file': (
+                    os.path.basename(backup_path) if backup_path else None
+                )
+            }
         )
         db.session.commit()
     except SQLAlchemyError:
@@ -3022,6 +3338,7 @@ def clear_operational_data():
         flash("Operational data could not be cleared. No changes were saved.", "error")
         return redirect(url_for('admin_panel'))
 
+    remove_receipt_files(receipt_files)
     summary = ", ".join(deleted_counts) or "no operational records were present"
     flash(f"Operational data cleared: {summary}. User accounts, service pricing, suppliers, store locations, and departments were retained.", "success")
     return redirect(url_for('admin_panel'))
@@ -3135,11 +3452,12 @@ def parse_legacy_payment_method(value):
 
 def parse_legacy_bill_workbook(workbook):
     sheet = workbook['Legacy Bills'] if 'Legacy Bills' in workbook.sheetnames else workbook.active
-    rows = list(sheet.iter_rows(values_only=True))
-    if not rows:
+    row_iterator = sheet.iter_rows(values_only=True)
+    header_row = next(row_iterator, None)
+    if header_row is None:
         raise ValueError('The legacy bill sheet is empty.')
     header_index = {}
-    for index, value in enumerate(rows[0]):
+    for index, value in enumerate(header_row):
         key = LEGACY_BILL_ALIASES.get(legacy_import_header(value))
         if key and key not in header_index:
             header_index[key] = index
@@ -3152,7 +3470,7 @@ def parse_legacy_bill_workbook(workbook):
             'The template is missing required columns: ' + ', '.join(missing)
         )
     parsed_rows = []
-    for row_number, row in enumerate(rows[1:], start=2):
+    for row_number, row in enumerate(row_iterator, start=2):
         if not any(legacy_import_text(value) for value in row):
             continue
         if len(parsed_rows) >= 500:
@@ -3243,6 +3561,7 @@ def import_legacy_bills_bulk():
     if len(data) > 5 * 1024 * 1024:
         return {'error': 'The file is larger than 5 MB.'}, 400
     try:
+        validate_xlsx_archive(data)
         workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
         rows = parse_legacy_bill_workbook(workbook)
     except Exception as exc:
@@ -3921,11 +4240,12 @@ def parse_store_import_workbook(workbook):
     if 'Items' not in workbook.sheetnames:
         raise ValueError("The workbook must contain an 'Items' sheet. Use the downloaded template.")
     sheet = workbook['Items']
-    rows = list(sheet.iter_rows(values_only=True))
-    if not rows:
+    row_iterator = sheet.iter_rows(values_only=True)
+    header_row = next(row_iterator, None)
+    if header_row is None:
         raise ValueError('The Items sheet is empty.')
     header_index = {}
-    for index, value in enumerate(rows[0]):
+    for index, value in enumerate(header_row):
         key = STORE_IMPORT_ALIASES.get(store_import_header(value))
         if key and key not in header_index:
             header_index[key] = index
@@ -3940,7 +4260,7 @@ def parse_store_import_workbook(workbook):
 
     parsed_rows = []
     seen_names = set()
-    for row_number, row in enumerate(rows[1:], start=2):
+    for row_number, row in enumerate(row_iterator, start=2):
         if not any(store_import_text(value) for value in row):
             continue
         if len(parsed_rows) >= 500:
@@ -4104,6 +4424,7 @@ def preview_store_import():
     if len(data) > 5 * 1024 * 1024:
         return {'error': 'The file is larger than 5 MB.'}, 400
     try:
+        validate_xlsx_archive(data)
         workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
         rows = parse_store_import_workbook(workbook)
     except Exception as exc:
@@ -6129,13 +6450,22 @@ def view_payment_receipt(payment_id):
     if 'user' not in session:
         return redirect(url_for('login'))
     payment = db.session.get(PaymentHistory, payment_id)
-    if not payment or not payment.receipt_file:
+    if (
+        not payment or not payment.receipt_file
+        or not receipt_filename_is_safe(payment.receipt_file)
+    ):
         return "Receipt not found.", 404
-    return send_from_directory(
-        app.config['UPLOAD_FOLDER'],
-        payment.receipt_file,
-        as_attachment=False
-    )
+    filename = payment.receipt_file
+    folders = [app.config['UPLOAD_FOLDER']]
+    if (
+        os.path.abspath(app.config['UPLOAD_FOLDER'])
+        == os.path.abspath(UPLOAD_FOLDER)
+    ):
+        folders.append(LEGACY_UPLOAD_FOLDER)
+    for folder in folders:
+        if os.path.isfile(os.path.join(folder, filename)):
+            return send_from_directory(folder, filename, as_attachment=True)
+    return "Receipt not found.", 404
 
 @app.route('/inventory/add', methods=['POST'])
 def add_inventory_item():
@@ -9094,15 +9424,10 @@ def fulfill_expense(exp_id):
 
     receipt_filename = None
     if upload and upload.filename:
-        safe_original_name = secure_filename(upload.filename)
-        if not safe_original_name or not allowed_file(safe_original_name):
-            flash("Receipt must be a PDF, PNG, JPG, or JPEG file.", "error")
+        extension = validate_receipt_upload(upload)
+        if not extension:
+            flash("Receipt must be a valid PDF, PNG, JPG, or JPEG file.", "error")
             return redirect(url_for('expenses_panel'))
-        if not upload.stream.read(1):
-            flash("The receipt file cannot be empty.", "error")
-            return redirect(url_for('expenses_panel'))
-        upload.stream.seek(0)
-        extension = safe_original_name.rsplit('.', 1)[1].lower()
         receipt_filename = f"{secrets.token_hex(16)}.{extension}"
 
     if not invoice_ref and not receipt_note and not receipt_filename:
@@ -9195,9 +9520,13 @@ def fulfill_expense(exp_id):
         flash("This document was updated by another administrator. Reload before recording payment.", "error")
         return redirect(url_for('expenses_panel'))
 
+    saved_receipt_path = None
     if receipt_filename:
         os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
-        upload.save(os.path.join(app.config['UPLOAD_FOLDER'], receipt_filename))
+        saved_receipt_path = os.path.join(
+            app.config['UPLOAD_FOLDER'], receipt_filename
+        )
+        upload.save(saved_receipt_path)
 
     db.session.add(PaymentHistory(
         expense_id=exp.id,
@@ -9224,7 +9553,18 @@ def fulfill_expense(exp_id):
             'receipt_file': receipt_filename
         }
     )
-    db.session.commit()
+    try:
+        db.session.commit()
+    except SQLAlchemyError:
+        db.session.rollback()
+        if saved_receipt_path:
+            try:
+                os.remove(saved_receipt_path)
+            except OSError:
+                pass
+        app.logger.exception("Failed to record expense payment for %s", exp_id)
+        flash("The payment could not be saved. No changes were recorded.", "error")
+        return redirect(url_for('expenses_panel'))
     flash(f"Payment recorded for {exp_id}.", "success")
     return redirect(url_for('expenses_panel'))
 
@@ -10249,6 +10589,24 @@ def export_recovery_receivables_csv():
     )
 
 ATTENDANCE_STATUSES = ('PRESENT', 'ABSENT', 'LATE', 'LEAVE')
+PUBLIC_HOLIDAY_NOTE = 'Public holiday'
+
+
+def normalize_attendance_notes(notes, is_holiday_work=False):
+    """Keep manual notes and automatically tag days marked as holidays."""
+    parts = [
+        part.strip()
+        for part in str(notes or '').split(';')
+        if part.strip()
+    ]
+    parts = [
+        part for part in parts
+        if part.lower() != PUBLIC_HOLIDAY_NOTE.lower()
+    ]
+    if is_holiday_work:
+        parts.append(PUBLIC_HOLIDAY_NOTE)
+    return '; '.join(parts)
+
 
 def attendance_register_data(selected_date, selected_end_date):
     """Attendance register for the selected date or inclusive date range."""
@@ -10417,13 +10775,19 @@ def daily_attendance():
                 return redirect(url_for(
                     'daily_attendance', date=selected_date, end_date=end_date
                 ))
+            is_off_day_work = request.form.get(f'off_day_{staff.id}') == 'on'
+            is_holiday_work = request.form.get(f'holiday_{staff.id}') == 'on'
+            notes = normalize_attendance_notes(
+                request.form.get(f'notes_{staff.id}', '').strip(),
+                is_holiday_work
+            )
             staff_attendance.append((
                 staff.id,
                 status,
                 hours,
-                request.form.get(f'off_day_{staff.id}') == 'on',
-                request.form.get(f'holiday_{staff.id}') == 'on',
-                request.form.get(f'notes_{staff.id}', '').strip()
+                is_off_day_work,
+                is_holiday_work,
+                notes
             ))
 
         created = 0
@@ -10550,9 +10914,12 @@ def api_mark_attendance():
         or not math.isfinite(hours) or not 0 <= hours <= 24
     ):
         return {'error': 'Enter a valid attendance status and hours (0-24).'}, 400
-    notes = str(payload.get('notes') or '').strip()
     is_off_day_work = bool(payload.get('is_off_day_work'))
     is_holiday_work = bool(payload.get('is_holiday_work'))
+    notes = normalize_attendance_notes(
+        str(payload.get('notes') or '').strip(),
+        is_holiday_work
+    )
     created = entry is None
     if created:
         entry = Attendance(
@@ -10702,6 +11069,332 @@ def attendance_rows(report_data):
             f"{row['undertime_hours']:.2f}"
         )
 
+ATTENDANCE_EXPORT_CODES = {
+    'PRESENT': 'P',
+    'ABSENT': 'A',
+    'LEAVE': 'L',
+    'LATE': 'T',
+}
+MONTH_NAMES = (
+    'January', 'February', 'March', 'April', 'May', 'June',
+    'July', 'August', 'September', 'October', 'November', 'December'
+)
+MONTH_ABBR = (
+    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'
+)
+
+
+def attendance_export_dates(start_date='', end_date=''):
+    if start_date and end_date:
+        start = datetime.strptime(start_date, '%Y-%m-%d').date()
+        end = datetime.strptime(end_date, '%Y-%m-%d').date()
+    else:
+        today = datetime.now().date()
+        start = today.replace(day=1)
+        end = (
+            (start + timedelta(days=32)).replace(day=1) - timedelta(days=1)
+        )
+    days = [
+        start + timedelta(days=offset)
+        for offset in range((end - start).days + 1)
+    ]
+    return start, end, days
+
+
+def attendance_export_filename(start, end):
+    if start.year == end.year and start.month == end.month:
+        return f"Staff Attendance {MONTH_ABBR[start.month - 1]} {start.year}.xlsx"
+    return (
+        f"Staff Attendance {start.strftime('%d %b %Y')} to "
+        f"{end.strftime('%d %b %Y')}.xlsx"
+    )
+
+
+def build_attendance_register_workbook(start_date='', end_date='', department='ALL'):
+    """Build the styled monthly attendance register workbook."""
+    start, end, days = attendance_export_dates(start_date, end_date)
+    same_month = start.year == end.year and start.month == end.month
+    sheet_title = (
+        f"{MONTH_ABBR[start.month - 1]} {start.year}" if same_month
+        else 'Attendance'
+    )
+    period_title = (
+        f"{MONTH_NAMES[start.month - 1].upper()} {start.year}"
+        if same_month else
+        f"{start.strftime('%d %b %Y').upper()} – {end.strftime('%d %b %Y').upper()}"
+    )
+    period_label = (
+        f"{MONTH_NAMES[start.month - 1]} {start.year}"
+        if same_month else
+        f"{start.strftime('%d %b %Y')} to {end.strftime('%d %b %Y')}"
+    )
+
+    staff_query = Staff.query
+    if department != 'ALL':
+        staff_query = staff_query.filter_by(department=department)
+    staff_list = staff_query.order_by(Staff.name).all()
+    staff_ids = {staff.id for staff in staff_list}
+    staff_names = {staff.id: staff.name for staff in staff_list}
+    entries = [
+        entry for entry in Attendance.query.filter(
+            Attendance.date >= start.isoformat(),
+            Attendance.date <= end.isoformat()
+        ).order_by(Attendance.date, Attendance.staff_id).all()
+        if entry.staff_id in staff_ids
+    ]
+    entries_by_key = {
+        (entry.staff_id, entry.date): entry for entry in entries
+    }
+
+    last_day_col = 2 + len(days)
+    start_analysis_col = last_day_col + 1
+    total_cols = start_analysis_col + 3
+    last_col_letter = get_column_letter(total_cols)
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = sheet_title[:31]
+    sheet.sheet_view.showGridLines = False
+    sheet.freeze_panes = 'C5'
+
+    navy = '1B365D'
+    teal = '335C67'
+    white = 'FFFFFF'
+    alt = 'F7F9FC'
+    weekend = 'EDF2F7'
+    muted = '64748B'
+    notes_fill = 'E8EEF5'
+    border_line = 'CBD5E1'
+    thin = Side(style='thin', color=border_line)
+    medium = Side(style='medium', color=navy)
+    border_all = Border(left=thin, right=thin, top=thin, bottom=thin)
+    border_header = Border(left=thin, right=thin, top=medium, bottom=medium)
+    navy_fill = PatternFill('solid', fgColor=navy)
+    teal_fill = PatternFill('solid', fgColor=teal)
+    white_fill = PatternFill('solid', fgColor=white)
+    alt_fill = PatternFill('solid', fgColor=alt)
+    weekend_fill = PatternFill('solid', fgColor=weekend)
+    notes_header_fill = PatternFill('solid', fgColor=notes_fill)
+    font_white_bold = Font(name='Calibri', size=10, bold=True, color=white)
+    font_weekend_header = Font(
+        name='Calibri', size=10, bold=True, color='CBD5E1'
+    )
+    font_body_bold = Font(name='Calibri', size=10, bold=True, color='000000')
+    font_body = Font(name='Calibri', size=10, color='000000')
+    font_weekend = Font(name='Calibri', size=10, color=muted)
+    font_notes = Font(name='Calibri', size=10, italic=True, color=navy)
+    font_note_line = Font(name='Calibri', size=10, color='000000')
+    center = Alignment(horizontal='center', vertical='center')
+    left = Alignment(horizontal='left', vertical='center')
+    left_wrap = Alignment(
+        horizontal='left', vertical='center', wrap_text=True
+    )
+
+    sheet.column_dimensions['A'].width = 6.3
+    sheet.column_dimensions['B'].width = 20
+    for column in range(3, last_day_col + 1):
+        sheet.column_dimensions[get_column_letter(column)].width = 4.6
+    for column in range(start_analysis_col, total_cols + 1):
+        sheet.column_dimensions[get_column_letter(column)].width = 13.42
+
+    # Title row
+    sheet.merge_cells(start_row=1, start_column=1, end_row=1, end_column=total_cols)
+    title_cell = sheet.cell(
+        row=1, column=1,
+        value=(
+            f"ATTENDANCE  REGISTER — {period_title} "
+            f"({len(staff_list)} EMPLOYEES)"
+        )
+    )
+    title_cell.fill = navy_fill
+    title_cell.font = font_white_bold
+    title_cell.alignment = left
+    sheet.row_dimensions[1].height = 30
+
+    # Weekday header row
+    sheet.merge_cells(start_row=3, start_column=1, end_row=3, end_column=2)
+    details_cell = sheet.cell(row=3, column=1, value='EMPLOYEE DETAILS')
+    details_cell.fill = teal_fill
+    details_cell.font = font_white_bold
+    details_cell.alignment = left
+    details_cell.border = border_all
+    for day_index, day in enumerate(days):
+        column = 3 + day_index
+        cell = sheet.cell(row=3, column=column, value=day.strftime('%a'))
+        cell.fill = teal_fill
+        cell.font = font_weekend_header if day.weekday() >= 5 else font_white_bold
+        cell.alignment = center
+        cell.border = border_all
+    sheet.merge_cells(
+        start_row=3, start_column=start_analysis_col,
+        end_row=3, end_column=total_cols
+    )
+    analysis_cell = sheet.cell(row=3, column=start_analysis_col, value='ANALYSIS')
+    analysis_cell.fill = teal_fill
+    analysis_cell.font = font_white_bold
+    analysis_cell.alignment = center
+    analysis_cell.border = border_all
+    sheet.row_dimensions[3].height = 19.5
+
+    # Column heading row
+    for column, label in ((1, 'SN'), (2, 'Employee Name')):
+        cell = sheet.cell(row=4, column=column, value=label)
+        cell.fill = navy_fill
+        cell.font = font_white_bold
+        cell.alignment = center if column == 1 else left_wrap
+        cell.border = border_header
+    for day_index, day in enumerate(days):
+        cell = sheet.cell(row=4, column=3 + day_index, value=day.day)
+        cell.fill = navy_fill
+        cell.font = font_white_bold
+        cell.alignment = center
+        cell.border = border_header
+    for offset, label in enumerate(
+        ('Present (P)', 'Paid Leave (L)', 'Absent (A)', 'Late (T)')
+    ):
+        cell = sheet.cell(
+            row=4, column=start_analysis_col + offset, value=label
+        )
+        cell.fill = navy_fill
+        cell.font = font_white_bold
+        cell.alignment = left_wrap
+        cell.border = border_header
+    sheet.row_dimensions[4].height = 25.5
+
+    # Employee rows
+    first_data_row = 5
+    for staff_index, staff in enumerate(staff_list):
+        row = first_data_row + staff_index
+        row_fill = white_fill if staff_index % 2 == 0 else alt_fill
+        sn_cell = sheet.cell(row=row, column=1, value=staff_index + 1)
+        sn_cell.fill = row_fill
+        sn_cell.font = font_body_bold
+        sn_cell.alignment = center
+        sn_cell.border = border_all
+        name_cell = sheet.cell(
+            row=row, column=2, value=(staff.name or '').upper()
+        )
+        name_cell.fill = row_fill
+        name_cell.font = font_body_bold
+        name_cell.alignment = left
+        name_cell.border = border_all
+        for day_index, day in enumerate(days):
+            day_key = day.isoformat()
+            entry = entries_by_key.get((staff.id, day_key))
+            code = ''
+            if entry is not None:
+                code = ATTENDANCE_EXPORT_CODES.get(
+                    entry.status, str(entry.status or '')[:2]
+                )
+            cell = sheet.cell(row=row, column=3 + day_index, value=code)
+            cell.border = border_all
+            cell.alignment = center
+            if day.weekday() >= 5:
+                cell.fill = weekend_fill
+                cell.font = font_weekend
+            else:
+                cell.fill = row_fill
+                cell.font = font_body_bold
+        day_range = (
+            f"C{row}:{get_column_letter(last_day_col)}{row}"
+        )
+        for offset, code in enumerate(('P', 'L', 'A', 'T')):
+            cell = sheet.cell(
+                row=row, column=start_analysis_col + offset,
+                value=f'=COUNTIF({day_range},"{code}")'
+            )
+            cell.fill = row_fill
+            cell.font = font_body
+            cell.alignment = center
+            cell.border = border_all
+            cell.number_format = '0'
+        sheet.row_dimensions[row].height = 21.75
+
+    # Legend row
+    legend_row = first_data_row + len(staff_list)
+    sheet.merge_cells(
+        start_row=legend_row, start_column=1,
+        end_row=legend_row, end_column=total_cols
+    )
+    legend_cell = sheet.cell(
+        row=legend_row, column=1,
+        value=(
+            f"Period: {period_label} ({len(days)} Days)  |  "
+            "Standard Shift: 8 Hrs/Day  |  "
+            "Codes: P = Present, A = Absent, L = Paid Leave, "
+            "T = Late, OFF = Rest Day"
+        )
+    )
+    legend_cell.fill = alt_fill
+    legend_cell.font = font_notes
+    legend_cell.alignment = left
+    legend_cell.border = border_all
+    sheet.row_dimensions[legend_row].height = 21.75
+
+    # Notes section
+    notes_header_row = legend_row + 1
+    sheet.merge_cells(
+        start_row=notes_header_row, start_column=1,
+        end_row=notes_header_row, end_column=total_cols
+    )
+    notes_header = sheet.cell(
+        row=notes_header_row, column=1, value='NOTES'
+    )
+    notes_header.fill = notes_header_fill
+    notes_header.font = font_notes
+    notes_header.alignment = left
+    notes_header.border = border_all
+    sheet.row_dimensions[notes_header_row].height = 15
+
+    holiday_dates = sorted({
+        entry.date for entry in entries if entry.is_holiday_work
+    })
+    manual_notes = []
+    for entry in entries:
+        note = (entry.notes or '').strip()
+        remaining = '; '.join(
+            part.strip() for part in note.split(';')
+            if part.strip()
+            and part.strip().lower() != PUBLIC_HOLIDAY_NOTE.lower()
+        )
+        if remaining:
+            manual_notes.append((entry.date, staff_names.get(
+                entry.staff_id, entry.staff_id
+            ), remaining))
+    note_lines = []
+    for date_value in holiday_dates:
+        holiday_date = datetime.strptime(date_value, '%Y-%m-%d').date()
+        note_lines.append(
+            f"{holiday_date.strftime('%d/%m/%y')}  "
+            "public holidays all to be paid"
+        )
+    for date_value, staff_name, note in manual_notes:
+        note_date = datetime.strptime(date_value, '%Y-%m-%d').date()
+        note_lines.append(
+            f"{note_date.strftime('%d/%m/%y')}  {staff_name}: {note}"
+        )
+    if not note_lines:
+        note_lines = ['No attendance notes recorded for this period.']
+    for offset, line in enumerate(note_lines):
+        row = notes_header_row + 1 + offset
+        sheet.merge_cells(
+            start_row=row, start_column=1,
+            end_row=row, end_column=total_cols
+        )
+        cell = sheet.cell(row=row, column=1, value=line)
+        cell.fill = white_fill
+        cell.font = font_note_line
+        cell.alignment = left_wrap
+        cell.border = Border(left=thin, right=thin, bottom=thin)
+        sheet.row_dimensions[row].height = 15.75
+
+    output = io.BytesIO()
+    workbook.save(output)
+    output.seek(0)
+    return output.getvalue(), attendance_export_filename(start, end)
+
+
 def csv_download(filename, headers, rows):
     output = io.StringIO()
     writer = csv.writer(output)
@@ -10817,13 +11510,15 @@ def export_hr_excel():
     department = request.args.get('department', 'ALL')
     if not validated_report_dates(start_date, end_date):
         return "Invalid date range.", 400
-    data = get_staff_attendance_report(start_date, end_date, department)
-    return excel_download(
-        'hr_attendance_report.xls',
-        ['Staff ID', 'Employee Name', 'Department', 'Days Worked',
-         'Off Days', 'Holidays', 'Total Hours', 'Overtime Hours',
-         'Undertime Hours'],
-        attendance_rows(data)
+    content, filename = build_attendance_register_workbook(
+        start_date, end_date, department
+    )
+    return Response(
+        content,
+        mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        headers={
+            'Content-Disposition': f'attachment; filename="{filename}"'
+        }
     )
 
 @app.route('/hr/staff/<staff_id>')
@@ -10922,4 +11617,5 @@ def export_csv():
     return Response(output, mimetype="text/csv", headers={"Content-Disposition": "attachment;filename=thika_gymkhana_transactions.csv"})
 
 if __name__ == '__main__':
-    app.run(debug=True, port=5000)
+    debug = os.environ.get('FLASK_DEBUG', '0').lower() in {'1', 'true', 'yes'}
+    app.run(debug=debug, port=5000)

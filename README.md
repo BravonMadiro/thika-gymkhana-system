@@ -26,6 +26,15 @@ On Windows PowerShell, set `$env:INITIAL_ADMIN_USERNAME = "admin"` and
 
 For production, also configure a persistent `FLASK_SECRET_KEY`, set
 `APP_ENV=production`, and use a persistent database path via `DATABASE_URL`.
+Set `SESSION_COOKIE_SECURE=1` when the app is served over HTTPS.
+
+The development server runs without the debugger by default. Enable it
+explicitly for local development with `FLASK_DEBUG=1 .venv/bin/python app.py`.
+
+Payment receipts are stored in `instance/uploads/` and can only be downloaded
+through the authenticated receipt route. Before automatic schema migrations and
+before clearing operational data, the SQLite database is backed up under
+`instance/backups/`. Cross-origin write requests are rejected.
 
 ## Run tests
 
@@ -60,7 +69,7 @@ npm run dev
 ```
 
 ```bash
-.venv/bin/python app.py
+FLASK_DEBUG=1 .venv/bin/python app.py
 ```
 
 Open the Vite URL shown in the first terminal. The Vite development server
