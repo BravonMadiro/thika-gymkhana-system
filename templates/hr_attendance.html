@@ -41,22 +41,50 @@
                 {{ staff_list|length }} employee(s)
                 {% if staff_list %}· <a class="text-emerald-700 hover:underline" href="{{ url_for('add_staff') }}">Add another employee</a>{% endif %}
             </p>
+            {% if selected_date != selected_end_date %}
+                <div class="mt-3 flex flex-wrap gap-2">
+                    {% for day in range_dates %}
+                        <span class="rounded px-2 py-1 text-xs {{ 'bg-emerald-100 text-emerald-800' if day.marked else 'bg-gray-100 text-gray-600' }}"
+                              title="{{ day.count }} of {{ staff_list|length }} staff marked">
+                            {{ day.date }}{% if day.marked %} ✓{% endif %}
+                        </span>
+                    {% endfor %}
+                </div>
+            {% endif %}
         </section>
 
         <form method="post" class="overflow-x-auto rounded bg-white shadow-sm">
             <input type="hidden" name="date" value="{{ selected_date }}">
             <input type="hidden" name="end_date" value="{{ selected_end_date }}">
-            <div class="flex items-center justify-between border-b p-4">
+            <div class="flex flex-wrap items-center justify-between gap-3 border-b p-4">
                 <div>
-                    <h2 class="font-semibold">Mark attendance</h2>
+                    <h2 class="font-semibold">{{ 'Update attendance' if existing_log else 'Mark attendance' }}</h2>
                     <p class="text-xs text-gray-500">Dates: {{ selected_date }} through {{ selected_end_date }}</p>
                 </div>
-                <button class="rounded bg-emerald-700 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-800" type="submit" {% if not staff_list or attendance_marked %}disabled{% endif %}>{{ 'Attendance Already Saved' if attendance_marked else 'Save Attendance' }}</button>
+                <button class="rounded bg-emerald-700 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-800" type="submit" {% if not staff_list %}disabled{% endif %}>{{ 'Update Attendance' if existing_log else 'Save Attendance' }}</button>
             </div>
-            {% if attendance_marked %}
-                <p class="border-b bg-amber-50 p-4 text-sm text-amber-800" role="status">Attendance for this date has already been saved. The register is read-only to prevent duplicate marking.</p>
+            {% if existing_log %}
+                <p class="border-b bg-amber-50 p-4 text-sm text-amber-800" role="status">Attendance for {{ selected_date }} is already saved. Saving changes will update the existing records.</p>
+            {% endif %}
+            {% if selected_date != selected_end_date %}
+                <div class="flex flex-wrap items-center gap-4 border-b bg-gray-50 p-4 text-sm">
+                    <span class="text-gray-600">{{ marked_dates|length }} of {{ range_dates|length }} dates already marked.</span>
+                    <label class="flex items-center gap-2 font-medium text-gray-700">
+                        <input type="checkbox" name="update_existing" value="on">
+                        Update dates that are already marked
+                    </label>
+                </div>
+            {% elif existing_log %}
+                <input type="hidden" name="update_existing" value="on">
             {% endif %}
             {% if staff_list %}
+                <div class="flex flex-wrap items-center gap-2 border-b p-4">
+                    <span class="text-xs font-semibold uppercase text-gray-500">Quick mark:</span>
+                    <button type="button" onclick="setAllStatus('PRESENT')" class="rounded border px-3 py-1.5 text-xs font-semibold text-gray-700 hover:bg-gray-50">All present</button>
+                    <button type="button" onclick="setAllStatus('LATE')" class="rounded border px-3 py-1.5 text-xs font-semibold text-gray-700 hover:bg-gray-50">All late</button>
+                    <button type="button" onclick="setAllStatus('ABSENT')" class="rounded border px-3 py-1.5 text-xs font-semibold text-gray-700 hover:bg-gray-50">All absent</button>
+                    <button type="button" onclick="setAllStatus('LEAVE')" class="rounded border px-3 py-1.5 text-xs font-semibold text-gray-700 hover:bg-gray-50">All on leave</button>
+                </div>
                 <table class="min-w-full divide-y divide-gray-200 text-sm">
                     <thead class="bg-gray-50 text-left text-xs uppercase text-gray-500">
                         <tr>
@@ -76,36 +104,48 @@
                             <tr>
                                 <td class="whitespace-nowrap px-4 py-3 font-medium">
                                     <a class="text-emerald-700 hover:underline" href="{{ url_for('individual_staff_report', staff_id=staff.id) }}">{{ staff.name or staff_id }}</a>
+                                    <div class="text-xs text-gray-500">{{ staff_id }}{% if staff.attendance %} · Saved{% endif %}</div>
                                 </td>
                                 <td class="px-4 py-3">{{ staff.department or '—' }}</td>
                                 <td class="px-4 py-3">
-                                    <select class="rounded border border-gray-300 p-2" name="status_{{ staff_id }}" {% if attendance_marked %}disabled{% endif %}>
+                                    <select class="rounded border border-gray-300 p-2" name="status_{{ staff_id }}">
                                         {% for status in ['PRESENT', 'ABSENT', 'LATE', 'LEAVE'] %}
                                             <option value="{{ status }}" {% if entry.get('status', 'PRESENT') == status %}selected{% endif %}>{{ status }}</option>
                                         {% endfor %}
                                     </select>
                                 </td>
                                 <td class="px-4 py-3">
-                                    <input class="w-24 rounded border border-gray-300 p-2" type="number" name="hours_{{ staff_id }}" min="0" max="24" step="0.25" value="{{ entry.get('hours_worked', 8) }}" {% if attendance_marked %}disabled{% endif %}>
+                                    <input class="w-24 rounded border border-gray-300 p-2" type="number" name="hours_{{ staff_id }}" min="0" max="24" step="0.25" value="{{ entry.get('hours_worked', 8) }}">
                                 </td>
                                 <td class="px-4 py-3 text-center">
-                                    <input type="checkbox" name="off_day_{{ staff_id }}" {% if entry.get('is_off_day_work') %}checked{% endif %} aria-label="Off day work for {{ staff.name or staff_id }}" {% if attendance_marked %}disabled{% endif %}>
+                                    <input type="checkbox" name="off_day_{{ staff_id }}" {% if entry.get('is_off_day_work') %}checked{% endif %} aria-label="Off day work for {{ staff.name or staff_id }}">
                                 </td>
                                 <td class="px-4 py-3 text-center">
-                                    <input type="checkbox" name="holiday_{{ staff_id }}" {% if entry.get('is_holiday_work') %}checked{% endif %} aria-label="Holiday work for {{ staff.name or staff_id }}" {% if attendance_marked %}disabled{% endif %}>
+                                    <input type="checkbox" name="holiday_{{ staff_id }}" {% if entry.get('is_holiday_work') %}checked{% endif %} aria-label="Holiday work for {{ staff.name or staff_id }}">
                                 </td>
                                 <td class="px-4 py-3">
-                                    <input class="min-w-40 rounded border border-gray-300 p-2" type="text" name="notes_{{ staff_id }}" value="{{ entry.get('notes', '') }}" aria-label="Notes for {{ staff.name or staff_id }}" {% if attendance_marked %}disabled{% endif %}>
+                                    <input class="min-w-40 rounded border border-gray-300 p-2" type="text" name="notes_{{ staff_id }}" value="{{ entry.get('notes', '') }}" aria-label="Notes for {{ staff.name or staff_id }}">
                                 </td>
                             </tr>
                         {% endfor %}
                     </tbody>
                 </table>
             {% else %}
-                <p class="p-6 text-sm text-gray-600">No staff records found. Add staff records to <code>data/staff.json</code> before marking attendance.</p>
+                <p class="p-6 text-sm text-gray-600">No staff records found. Add staff records before marking attendance.</p>
             {% endif %}
         </form>
 </div>
     </main>
+    <script>
+        function setAllStatus(status) {
+            const defaultHours = ['PRESENT', 'LATE'].includes(status) ? 8 : 0;
+            document.querySelectorAll('select[name^="status_"]').forEach((select) => {
+                select.value = status;
+                const staffId = select.name.slice('status_'.length);
+                const hours = document.querySelector('input[name="hours_' + staffId + '"]');
+                if (hours) hours.value = defaultHours;
+            });
+        }
+    </script>
 </body>
 </html>

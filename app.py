@@ -137,6 +137,101 @@ def clean_customer_name(value):
         r'\s*\(\s*\d+\s*pax\s*\)\s*$', '', str(value), flags=re.IGNORECASE
     ).strip()
 
+def log_audit_event(action, entity_type, entity_id, summary, details=None):
+    """Queue an immutable control-trail entry on the current transaction."""
+    detail_text = None
+    if details is not None:
+        try:
+            detail_text = json.dumps(details, default=str, sort_keys=True)
+        except (TypeError, ValueError):
+            detail_text = json.dumps({'detail': str(details)})
+    entry = AuditLog(
+        actor=session.get('user') or 'system',
+        action=str(action)[:60],
+        entity_type=str(entity_type)[:60],
+        entity_id=str(entity_id)[:80] if entity_id is not None else None,
+        summary=str(summary)[:500],
+        details=detail_text
+    )
+    db.session.add(entry)
+    return entry
+
+def unique_reference(prefix, model):
+    while True:
+        code = f"{prefix}-{datetime.now():%Y%m%d}-{secrets.token_hex(2).upper()}"
+        if not model.query.filter_by(reference=code).first():
+            return code
+
+def serialize_stock_count(stock_count):
+    return {
+        'id': stock_count.id,
+        'reference': stock_count.reference,
+        'status': stock_count.status,
+        'notes': stock_count.notes,
+        'created_by': stock_count.created_by,
+        'created_at': (
+            stock_count.created_at.isoformat()
+            if stock_count.created_at else None
+        ),
+        'approved_by': stock_count.approved_by,
+        'approved_at': (
+            stock_count.approved_at.isoformat()
+            if stock_count.approved_at else None
+        ),
+        'rejected_by': stock_count.rejected_by,
+        'rejected_at': (
+            stock_count.rejected_at.isoformat()
+            if stock_count.rejected_at else None
+        ),
+        'rejection_reason': stock_count.rejection_reason,
+        'lines': [{
+            'id': line.id,
+            'item_id': line.item_id,
+            'item': line.item.name if line.item else None,
+            'unit_of_measure': (
+                line.item.unit_of_measure if line.item else None
+            ),
+            'system_quantity': float(line.system_quantity),
+            'counted_quantity': float(line.counted_quantity),
+            'difference': float(line.difference),
+            'unit_cost': (
+                str(line.unit_cost) if line.unit_cost is not None else None
+            ),
+            'value_difference': (
+                str(line.value_difference)
+                if line.value_difference is not None else None
+            ),
+            'reason_code': line.reason_code,
+            'note': line.note
+        } for line in stock_count.lines]
+    }
+
+def serialize_supplier_return(record):
+    return {
+        'id': record.id,
+        'reference': record.reference,
+        'item_id': record.item_id,
+        'item': record.item.name if record.item else None,
+        'unit_of_measure': (
+            record.item.unit_of_measure if record.item else None
+        ),
+        'supplier_id': record.supplier_id,
+        'supplier': record.supplier.name if record.supplier else None,
+        'quantity': float(record.quantity),
+        'unit_cost': (
+            str(record.unit_cost) if record.unit_cost is not None else None
+        ),
+        'total_value': (
+            str(record.total_value) if record.total_value is not None else None
+        ),
+        'credit_note_ref': record.credit_note_ref,
+        'reason': record.reason,
+        'created_by': record.created_by,
+        'created_at': (
+            record.created_at.isoformat() if record.created_at else None
+        )
+    }
+
 
 class User(db.Model):
     __tablename__ = 'users'
@@ -523,6 +618,99 @@ class StockMovement(db.Model):
     expense = db.relationship('Expense')
     goods_receipt = db.relationship('GoodsReceipt')
     location = db.relationship('InventoryLocation')
+
+class AuditLog(db.Model):
+    __tablename__ = 'audit_logs'
+    id = db.Column(db.Integer, primary_key=True)
+    created_at = db.Column(
+        db.DateTime, default=datetime.utcnow, nullable=False, index=True
+    )
+    actor = db.Column(db.String(64), nullable=True)
+    action = db.Column(db.String(60), nullable=False, index=True)
+    entity_type = db.Column(db.String(60), nullable=False, index=True)
+    entity_id = db.Column(db.String(80), nullable=True)
+    summary = db.Column(db.String(500), nullable=False)
+    details = db.Column(db.Text, nullable=True)
+
+class StockCount(db.Model):
+    __tablename__ = 'stock_counts'
+    id = db.Column(db.Integer, primary_key=True)
+    reference = db.Column(db.String(40), unique=True, nullable=False)
+    status = db.Column(
+        db.String(20), nullable=False, default='PENDING', index=True
+    )
+    notes = db.Column(db.String(500), nullable=True)
+    created_by = db.Column(db.String(64), nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    approved_by = db.Column(db.String(64), nullable=True)
+    approved_at = db.Column(db.DateTime, nullable=True)
+    rejected_by = db.Column(db.String(64), nullable=True)
+    rejected_at = db.Column(db.DateTime, nullable=True)
+    rejection_reason = db.Column(db.String(500), nullable=True)
+
+    lines = db.relationship(
+        'StockCountLine', back_populates='stock_count',
+        cascade='all, delete-orphan', order_by='StockCountLine.id'
+    )
+
+class StockCountLine(db.Model):
+    __tablename__ = 'stock_count_lines'
+    id = db.Column(db.Integer, primary_key=True)
+    stock_count_id = db.Column(
+        db.Integer, db.ForeignKey('stock_counts.id'), nullable=False
+    )
+    item_id = db.Column(
+        db.Integer, db.ForeignKey('inventory_items.id'), nullable=False
+    )
+    system_quantity = db.Column(db.Numeric(14, 3), nullable=False)
+    counted_quantity = db.Column(db.Numeric(14, 3), nullable=False)
+    difference = db.Column(db.Numeric(14, 3), nullable=False)
+    unit_cost = db.Column(db.Numeric(10, 2), nullable=True)
+    value_difference = db.Column(db.Numeric(16, 2), nullable=True)
+    reason_code = db.Column(db.String(30), nullable=False, default='COUNT_CORRECTION')
+    note = db.Column(db.String(500), nullable=True)
+
+    stock_count = db.relationship('StockCount', back_populates='lines')
+    item = db.relationship('InventoryItem')
+
+class SupplierReturn(db.Model):
+    __tablename__ = 'supplier_returns'
+    id = db.Column(db.Integer, primary_key=True)
+    reference = db.Column(db.String(40), unique=True, nullable=False)
+    item_id = db.Column(
+        db.Integer, db.ForeignKey('inventory_items.id'), nullable=False
+    )
+    supplier_id = db.Column(
+        db.Integer, db.ForeignKey('suppliers.id'), nullable=True
+    )
+    quantity = db.Column(db.Numeric(14, 3), nullable=False)
+    unit_cost = db.Column(db.Numeric(10, 2), nullable=True)
+    total_value = db.Column(db.Numeric(16, 2), nullable=True)
+    credit_note_ref = db.Column(db.String(100), nullable=True)
+    reason = db.Column(db.String(500), nullable=False)
+    created_by = db.Column(db.String(64), nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+
+    item = db.relationship('InventoryItem')
+    supplier = db.relationship('Supplier')
+
+class MpesaStatementLine(db.Model):
+    __tablename__ = 'mpesa_statement_lines'
+    id = db.Column(db.Integer, primary_key=True)
+    reference = db.Column(db.String(30), unique=True, nullable=False)
+    amount = db.Column(db.Numeric(12, 2), nullable=False)
+    paid_at = db.Column(db.String(30), nullable=True)
+    payer_name = db.Column(db.String(120), nullable=True)
+    account_number = db.Column(db.String(50), nullable=True)
+    matched_transaction_id = db.Column(
+        db.String(32), db.ForeignKey('transactions.id'), nullable=True, unique=True
+    )
+    matched_by = db.Column(db.String(64), nullable=True)
+    matched_at = db.Column(db.DateTime, nullable=True)
+    imported_by = db.Column(db.String(64), nullable=True)
+    imported_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+
+    transaction = db.relationship('Transaction')
 
 class FixedAsset(db.Model):
     __tablename__ = 'fixed_assets'
@@ -1432,6 +1620,51 @@ def spreadsheet_safe_cell(value):
     if text.startswith(('=', '+', '-', '@', '\t', '\r', '\n')) or text.lstrip().startswith(('=', '+', '-', '@')):
         return f"'{text}"
     return text
+
+BILL_EXPORT_HEADERS = [
+    'Bill', 'Date', 'Guest', 'Pax', 'Service', 'Amount', 'Status',
+    'Payment method', 'Reference', 'Staff', 'Confirmed by'
+]
+
+def filtered_bills(args):
+    """Bill search filters shared by the page, the API and the exports."""
+    search = (args.get('q') or '').strip()
+    status_filter = (args.get('status') or '').strip()
+    date_filter = (args.get('date') or '').strip()
+    query = Transaction.query
+    if search:
+        like = f'%{search.lower()}%'
+        query = query.filter(or_(
+            db.func.lower(Transaction.id).like(like),
+            db.func.lower(Transaction.customer_name).like(like),
+            db.func.lower(Transaction.category).like(like),
+            db.func.lower(Transaction.reference).like(like),
+            Transaction.date.like(like),
+            Transaction.amount.like(like)
+        ))
+    if status_filter in {'Paid', 'Pending', 'Void'}:
+        query = query.filter(Transaction.status == status_filter)
+    if date_filter and is_valid_iso_date(date_filter):
+        query = query.filter(Transaction.date.like(f'{date_filter}%'))
+    return query.order_by(Transaction.date.desc(), Transaction.id.desc())
+
+def bill_export_rows(bills):
+    rows = []
+    for bill in bills:
+        rows.append([
+            bill.id,
+            bill.date,
+            bill.customer_display,
+            int(bill.guest_pax or 1),
+            bill_service_names(bill),
+            bill.amount,
+            bill.status,
+            display_payment_method(bill.payment_method),
+            bill.reference,
+            bill.created_by or '',
+            bill.confirmed_by or ''
+        ])
+    return rows
 
 class TemplateRecord(dict):
     def __getattr__(self, name):
@@ -2359,6 +2592,19 @@ def create_bill():
             amount=line['amount']
         ))
     db.session.add(new_tx)
+    log_audit_event(
+        'BILL_CREATED', 'transaction', new_id,
+        f"Bill {new_id} created for {customer_name}: KSh {total_amount:,.2f}",
+        {
+            'customer': customer_name,
+            'amount': f"{total_amount:.2f}",
+            'line_count': len(lines_data),
+            'stock_deducted': {
+                str(item_id): quantity
+                for item_id, quantity in required_stock.items()
+            }
+        }
+    )
     db.session.commit()
     return redirect(url_for('view_invoice', tx_id=new_id))
 
@@ -2414,6 +2660,11 @@ def void_bill(tx_id):
             unit_cost=item_unit_cost(item), balance_after=new_stock,
             reason_code='BILL_VOID'
         )
+    log_audit_event(
+        'BILL_VOIDED', 'transaction', tx.id,
+        f"Bill {tx.id} voided by {session.get('user')}: {reason}",
+        {'reason': reason, 'amount': tx.amount}
+    )
     db.session.commit()
     flash(f"Bill {tx.id} voided.", "success")
     return redirect(url_for('view_invoice', tx_id=tx_id))
@@ -2468,6 +2719,16 @@ def confirm_payment(tx_id):
     tx.reference = ref_code
     tx.confirmed_by = session.get('user')
     tx.date = datetime.now().strftime('%Y-%m-%d %H:%M')
+    log_audit_event(
+        'PAYMENT_CONFIRMED', 'transaction', tx.id,
+        f"Payment confirmed for {tx.id}: KSh {tx.amount} by {payment_method} ({ref_code})",
+        {
+            'amount': tx.amount,
+            'payment_method': payment_method,
+            'reference': ref_code,
+            'customer': tx.customer_display
+        }
+    )
     db.session.commit()
     
     return redirect(url_for('index', date=tx.date[:10]))
@@ -2719,6 +2980,10 @@ def clear_operational_data():
         ('inventory import batches', InventoryImportBatch),
         ('attendance records', Attendance),
         ('staff records', Staff),
+        ('stock count lines', StockCountLine),
+        ('stock counts', StockCount),
+        ('supplier returns', SupplierReturn),
+        ('mpesa statement lines', MpesaStatementLine),
         ('recovery settlements', RecoverySettlement),
         ('recovery receivables', RecoveryReceivable),
         ('goods receipt lines', GoodsReceiptLine),
@@ -2743,6 +3008,13 @@ def clear_operational_data():
             deleted = db.session.query(model).delete(synchronize_session=False)
             if deleted:
                 deleted_counts.append(f"{deleted} {label}")
+        log_audit_event(
+            'OPERATIONAL_DATA_CLEARED', 'system', None,
+            "Operational data cleared: " + (
+                ", ".join(deleted_counts) or "no operational records were present"
+            ),
+            {'deleted_counts': deleted_counts}
+        )
         db.session.commit()
     except SQLAlchemyError:
         db.session.rollback()
@@ -3130,12 +3402,7 @@ def api_bootstrap():
             'customer_name': transaction.customer_display,
             'category': transaction.category,
             'guest_pax': transaction.guest_pax,
-            'service_summary': (
-                ', '.join(
-                    f"{line.service_name} x{line.quantity}"
-                    for line in transaction.lines
-                ) if transaction.lines else transaction.category
-            ),
+            'service_summary': bill_service_names(transaction),
             'pax': transaction.pax,
             'amount': transaction.amount,
             'status': transaction.status,
@@ -4160,10 +4427,565 @@ def transaction_service_lines(transaction):
         Decimal(str(transaction.amount))
     )]
 
+def bill_service_names(transaction):
+    """Service names for list views. Quantities are a separate column."""
+    return ', '.join(
+        name for name, _quantity, _amount in transaction_service_lines(transaction)
+    )
+
+def filtered_audit_logs(args):
+    query = AuditLog.query
+    action = (args.get('action') or '').strip().upper()
+    entity_type = (args.get('entity_type') or '').strip()
+    search = (args.get('q') or '').strip()
+    if action:
+        query = query.filter(AuditLog.action == action)
+    if entity_type:
+        query = query.filter(AuditLog.entity_type == entity_type)
+    if search:
+        like = f'%{search.lower()}%'
+        query = query.filter(or_(
+            db.func.lower(db.func.coalesce(AuditLog.actor, '')).like(like),
+            db.func.lower(AuditLog.action).like(like),
+            db.func.lower(AuditLog.entity_type).like(like),
+            db.func.lower(db.func.coalesce(AuditLog.entity_id, '')).like(like),
+            db.func.lower(AuditLog.summary).like(like)
+        ))
+    return query.order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
+
+MPESA_STATEMENT_ALIASES = {
+    'receipt': 'reference', 'receipt no': 'reference',
+    'receipt number': 'reference', 'reference': 'reference',
+    'ref': 'reference', 'mpesa code': 'reference',
+    'm pesa code': 'reference', 'transaction code': 'reference',
+    'code': 'reference',
+    'amount': 'amount', 'paid amount': 'amount', 'value': 'amount',
+    'credit': 'amount',
+    'date': 'paid_at', 'paid at': 'paid_at', 'payment date': 'paid_at',
+    'transaction date': 'paid_at', 'time': 'paid_at',
+    'payer': 'payer_name', 'payer name': 'payer_name', 'name': 'payer_name',
+    'customer': 'payer_name', 'customer name': 'payer_name',
+    'account': 'account_number', 'account no': 'account_number',
+    'account number': 'account_number', 'bill reference': 'account_number',
+    'phone': 'account_number', 'msisdn': 'account_number'
+}
+
+def parse_mpesa_statement_csv(raw_text):
+    rows = list(csv.reader(io.StringIO(raw_text)))
+    rows = [
+        row for row in rows
+        if any(str(cell or '').strip() for cell in row)
+    ]
+    if not rows:
+        raise ValueError("The statement file is empty.")
+    header_index = {}
+    for index, heading in enumerate(rows[0]):
+        normalized = re.sub(
+            r'[^a-z0-9]+', ' ', str(heading or '').strip().lower()
+        ).strip()
+        key = MPESA_STATEMENT_ALIASES.get(normalized)
+        if key and key not in header_index:
+            header_index[key] = index
+    if 'reference' not in header_index or 'amount' not in header_index:
+        raise ValueError(
+            "The statement CSV must include Receipt/Reference and Amount columns."
+        )
+
+    parsed = []
+    errors = []
+    seen_references = set()
+
+    def cell(row, key):
+        index = header_index.get(key)
+        if index is None or index >= len(row):
+            return ''
+        return str(row[index] or '').strip()
+
+    for row_number, row in enumerate(rows[1:], start=2):
+        if len(parsed) >= 2000:
+            errors.append("The statement is limited to 2000 rows.")
+            break
+        reference = re.sub(r'\s+', '', cell(row, 'reference').upper())
+        if not reference:
+            errors.append(f"Row {row_number}: receipt/reference is required.")
+            continue
+        if len(reference) > 30 or not re.fullmatch(r'[A-Z0-9._-]+', reference):
+            errors.append(
+                f"Row {row_number}: receipt/reference must use up to 30 letters, digits, dots, dashes, or underscores."
+            )
+            continue
+        if reference in seen_references:
+            errors.append(
+                f"Row {row_number}: duplicate receipt {reference} in the file."
+            )
+            continue
+        seen_references.add(reference)
+        raw_amount = cell(row, 'amount').replace(',', '').replace(' ', '')
+        try:
+            amount = Decimal(raw_amount).quantize(
+                Decimal('0.01'), rounding=ROUND_HALF_UP
+            )
+        except (InvalidOperation, ValueError):
+            errors.append(f"Row {row_number}: amount is not a valid number.")
+            continue
+        if (
+            not amount.is_finite() or amount <= 0
+            or amount > Decimal('999999999.99')
+        ):
+            errors.append(f"Row {row_number}: amount must be positive and within range.")
+            continue
+        parsed.append({
+            'reference': reference,
+            'amount': amount,
+            'paid_at': cell(row, 'paid_at')[:30] or None,
+            'payer_name': cell(row, 'payer_name')[:120] or None,
+            'account_number': cell(row, 'account_number')[:50] or None
+        })
+
+    if errors:
+        message = '; '.join(errors[:3])
+        if len(errors) > 3:
+            message += f" (+{len(errors) - 3} more)"
+        raise ValueError(f"Import rejected: {message}. No rows were imported.")
+    if not parsed:
+        raise ValueError("No statement rows were found.")
+    return parsed
+
+@app.route('/audit-log')
+def audit_log_page():
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+    if os.path.isfile(
+        os.path.join(app.static_folder, 'react', 'assets', 'index.js')
+    ):
+        return render_template('react_app.html')
+    return redirect(url_for('admin_panel'))
+
+@app.route('/mpesa-reconciliation')
+def mpesa_reconciliation_page():
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+    if os.path.isfile(
+        os.path.join(app.static_folder, 'react', 'assets', 'index.js')
+    ):
+        return render_template('react_app.html')
+    return redirect(url_for('admin_panel'))
+
+@app.route('/mpesa-reconciliation/template')
+def download_mpesa_statement_template():
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(['Receipt', 'Amount', 'Date', 'Payer', 'Account'])
+    writer.writerow(['SXY1234567', '1500.00', '2026-01-31', 'Jane Guest', 'GUEST'])
+    return Response(
+        output.getvalue(),
+        mimetype='text/csv',
+        headers={
+            'Content-Disposition':
+            'attachment;filename=mpesa_statement_template.csv'
+        }
+    )
+
+@app.route('/mpesa-reconciliation/import', methods=['POST'])
+def import_mpesa_statement():
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+    uploaded = request.files.get('file')
+    if not uploaded or not uploaded.filename:
+        flash("Choose a CSV statement file to import.", "error")
+        return redirect(url_for('mpesa_reconciliation_page'))
+    if not uploaded.filename.lower().endswith('.csv'):
+        flash("The statement must be a CSV file.", "error")
+        return redirect(url_for('mpesa_reconciliation_page'))
+    raw = uploaded.read()
+    if len(raw) > 2 * 1024 * 1024:
+        flash("The statement file is larger than 2 MB.", "error")
+        return redirect(url_for('mpesa_reconciliation_page'))
+    try:
+        parsed_rows = parse_mpesa_statement_csv(
+            raw.decode('utf-8-sig', errors='replace')
+        )
+    except (ValueError, csv.Error) as exc:
+        flash(str(exc), "error")
+        return redirect(url_for('mpesa_reconciliation_page'))
+
+    new_rows = []
+    duplicates = 0
+    for row in parsed_rows:
+        if MpesaStatementLine.query.filter_by(
+            reference=row['reference']
+        ).first():
+            duplicates += 1
+            continue
+        new_rows.append(row)
+    if not new_rows:
+        flash(
+            f"No new statement rows were imported; {duplicates} already existed.",
+            "error"
+        )
+        return redirect(url_for('mpesa_reconciliation_page'))
+
+    matched_tx_ids = {
+        line.matched_transaction_id
+        for line in MpesaStatementLine.query.filter(
+            MpesaStatementLine.matched_transaction_id.isnot(None)
+        ).all()
+    }
+    matched_count = 0
+    mismatch_count = 0
+    unmatched_count = 0
+    for row in new_rows:
+        candidates = Transaction.query.filter(
+            Transaction.status == 'Paid',
+            Transaction.payment_method.in_(MPESA_PAYMENT_METHODS),
+            db.func.upper(Transaction.reference) == row['reference']
+        ).all()
+        tx = None
+        for candidate in candidates:
+            try:
+                candidate_amount = Decimal(str(candidate.amount))
+            except InvalidOperation:
+                continue
+            if (
+                candidate_amount == row['amount']
+                and candidate.id not in matched_tx_ids
+            ):
+                tx = candidate
+                break
+        line = MpesaStatementLine(
+            reference=row['reference'],
+            amount=row['amount'],
+            paid_at=row['paid_at'],
+            payer_name=row['payer_name'],
+            account_number=row['account_number'],
+            imported_by=session.get('user')
+        )
+        if tx:
+            line.matched_transaction_id = tx.id
+            line.matched_by = session.get('user')
+            line.matched_at = datetime.utcnow()
+            matched_tx_ids.add(tx.id)
+            matched_count += 1
+        elif candidates:
+            mismatch_count += 1
+        else:
+            unmatched_count += 1
+        db.session.add(line)
+
+    log_audit_event(
+        'MPESA_STATEMENT_IMPORTED', 'mpesa_statement', None,
+        f"M-Pesa statement imported: {len(new_rows)} new line(s), {matched_count} matched",
+        {
+            'imported': len(new_rows),
+            'duplicates_skipped': duplicates,
+            'matched': matched_count,
+            'amount_mismatch': mismatch_count,
+            'unmatched': unmatched_count
+        }
+    )
+    try:
+        db.session.commit()
+    except SQLAlchemyError:
+        db.session.rollback()
+        flash("The statement could not be saved. No rows were imported.", "error")
+        return redirect(url_for('mpesa_reconciliation_page'))
+    flash(
+        f"Imported {len(new_rows)} statement line(s): {matched_count} matched, "
+        f"{mismatch_count} amount mismatch(es), {unmatched_count} unmatched"
+        + (f", {duplicates} duplicate(s) skipped." if duplicates else "."),
+        "success"
+    )
+    return redirect(url_for('mpesa_reconciliation_page'))
+
+@app.route('/mpesa-reconciliation/<int:line_id>/match', methods=['POST'])
+def match_mpesa_statement_line(line_id):
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+    line = db.session.get(MpesaStatementLine, line_id)
+    if not line:
+        return "Statement line not found.", 404
+    if line.matched_transaction_id:
+        flash("This statement line is already matched.", "error")
+        return redirect(url_for('mpesa_reconciliation_page'))
+    transaction_id = request.form.get('transaction_id', '').strip()
+    tx = db.session.get(Transaction, transaction_id) if transaction_id else None
+    if (
+        not tx or tx.status != 'Paid'
+        or tx.payment_method not in MPESA_PAYMENT_METHODS
+    ):
+        flash("Select a paid M-Pesa bill to match.", "error")
+        return redirect(url_for('mpesa_reconciliation_page'))
+    try:
+        tx_amount = Decimal(str(tx.amount))
+    except InvalidOperation:
+        tx_amount = Decimal('NaN')
+    if not tx_amount.is_finite() or tx_amount != line.amount:
+        flash(
+            f"Amount mismatch: statement KSh {line.amount} and bill "
+            f"KSh {tx.amount}. Correct the record before matching.",
+            "error"
+        )
+        return redirect(url_for('mpesa_reconciliation_page'))
+    if MpesaStatementLine.query.filter(
+        MpesaStatementLine.id != line.id,
+        MpesaStatementLine.matched_transaction_id == tx.id
+    ).first():
+        flash("That bill is already matched to another statement line.", "error")
+        return redirect(url_for('mpesa_reconciliation_page'))
+    line.matched_transaction_id = tx.id
+    line.matched_by = session.get('user')
+    line.matched_at = datetime.utcnow()
+    log_audit_event(
+        'MPESA_LINE_MATCHED', 'mpesa_statement', line.id,
+        f"Statement line {line.reference} manually matched to bill {tx.id}",
+        {
+            'statement_reference': line.reference,
+            'statement_amount': str(line.amount),
+            'bill_id': tx.id,
+            'bill_reference': tx.reference
+        }
+    )
+    db.session.commit()
+    flash(f"Statement line {line.reference} matched to bill {tx.id}.", "success")
+    return redirect(url_for('mpesa_reconciliation_page'))
+
+@app.route('/mpesa-reconciliation/<int:line_id>/unmatch', methods=['POST'])
+def unmatch_mpesa_statement_line(line_id):
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+    line = db.session.get(MpesaStatementLine, line_id)
+    if not line:
+        return "Statement line not found.", 404
+    if not line.matched_transaction_id:
+        flash("This statement line is not matched.", "error")
+        return redirect(url_for('mpesa_reconciliation_page'))
+    old_transaction_id = line.matched_transaction_id
+    line.matched_transaction_id = None
+    line.matched_by = None
+    line.matched_at = None
+    log_audit_event(
+        'MPESA_LINE_UNMATCHED', 'mpesa_statement', line.id,
+        f"Statement line {line.reference} unmatched from bill {old_transaction_id}",
+        {
+            'statement_reference': line.reference,
+            'bill_id': old_transaction_id
+        }
+    )
+    db.session.commit()
+    flash(f"Statement line {line.reference} unmatched.", "success")
+    return redirect(url_for('mpesa_reconciliation_page'))
+
 @app.route('/api/portal/<section>', methods=['GET'])
 def api_portal(section):
     if 'user' not in session:
         return {'error': 'Authentication required.'}, 401
+
+    if section == 'audit-log':
+        if session.get('role') != 'admin':
+            return {'error': 'Administrator access required.'}, 403
+        try:
+            page = max(1, int(request.args.get('page', '1')))
+        except (TypeError, ValueError):
+            page = 1
+        per_page = 50
+        query = filtered_audit_logs(request.args)
+        total = query.count()
+        pages = max(1, (total + per_page - 1) // per_page)
+        page = min(page, pages)
+        entries = query.offset((page - 1) * per_page).limit(per_page).all()
+        serialized = []
+        for entry in entries:
+            details = None
+            if entry.details:
+                try:
+                    details = json.loads(entry.details)
+                except (TypeError, ValueError):
+                    details = entry.details
+            serialized.append({
+                'id': entry.id,
+                'created_at': (
+                    entry.created_at.isoformat() if entry.created_at else None
+                ),
+                'actor': entry.actor,
+                'action': entry.action,
+                'entity_type': entry.entity_type,
+                'entity_id': entry.entity_id,
+                'summary': entry.summary,
+                'details': details
+            })
+        return {
+            'entries': serialized,
+            'page': page,
+            'pages': pages,
+            'total': total,
+            'filters': {
+                'q': (request.args.get('q') or '').strip(),
+                'action': (request.args.get('action') or '').strip().upper(),
+                'entity_type': (request.args.get('entity_type') or '').strip()
+            },
+            'actions': [
+                row[0] for row in db.session.query(AuditLog.action)
+                .distinct().order_by(AuditLog.action).all()
+            ],
+            'entity_types': [
+                row[0] for row in db.session.query(AuditLog.entity_type)
+                .distinct().order_by(AuditLog.entity_type).all()
+            ]
+        }
+
+    if section == 'stock-counts':
+        counts = StockCount.query.order_by(
+            StockCount.created_at.desc(), StockCount.id.desc()
+        ).limit(100).all()
+        return {
+            'stock_counts': [
+                serialize_stock_count(stock_count) for stock_count in counts
+            ],
+            'pending_count': StockCount.query.filter_by(
+                status='PENDING'
+            ).count()
+        }
+
+    if section == 'supplier-returns':
+        returns = SupplierReturn.query.order_by(
+            SupplierReturn.created_at.desc(), SupplierReturn.id.desc()
+        ).limit(100).all()
+        return {
+            'supplier_returns': [
+                serialize_supplier_return(record) for record in returns
+            ]
+        }
+
+    if section == 'mpesa-reconciliation':
+        if session.get('role') != 'admin':
+            return {'error': 'Administrator access required.'}, 403
+        lines = MpesaStatementLine.query.order_by(
+            MpesaStatementLine.imported_at.desc(),
+            MpesaStatementLine.id.desc()
+        ).limit(500).all()
+        paid_mpesa = Transaction.query.filter(
+            Transaction.status == 'Paid',
+            Transaction.payment_method.in_(MPESA_PAYMENT_METHODS)
+        ).order_by(Transaction.date.desc(), Transaction.id.desc()).all()
+        paid_by_id = {transaction.id: transaction for transaction in paid_mpesa}
+        matched_ids = {
+            line.matched_transaction_id
+            for line in MpesaStatementLine.query.filter(
+                MpesaStatementLine.matched_transaction_id.isnot(None)
+            ).all()
+        }
+        reference_candidates = {}
+        for transaction in paid_mpesa:
+            key = (transaction.reference or '').strip().upper()
+            reference_candidates.setdefault(key, []).append(transaction)
+        line_rows = []
+        statement_total = Decimal('0.00')
+        matched_total = Decimal('0.00')
+        unmatched_count = 0
+        unmatched_total = Decimal('0.00')
+        mismatch_count = 0
+        match_count = 0
+        for line in lines:
+            statement_total += line.amount
+            matched_tx = (
+                paid_by_id.get(line.matched_transaction_id)
+                or (
+                    db.session.get(Transaction, line.matched_transaction_id)
+                    if line.matched_transaction_id else None
+                )
+            )
+            candidates = reference_candidates.get(
+                (line.reference or '').strip().upper(), []
+            )
+            if matched_tx:
+                status = 'MATCHED'
+                match_count += 1
+                matched_total += line.amount
+            else:
+                amount_matches = False
+                for candidate in candidates:
+                    try:
+                        if Decimal(str(candidate.amount)) == line.amount:
+                            amount_matches = True
+                            break
+                    except InvalidOperation:
+                        continue
+                if candidates and not amount_matches:
+                    status = 'AMOUNT_MISMATCH'
+                    mismatch_count += 1
+                else:
+                    status = 'UNMATCHED'
+                unmatched_count += 1
+                unmatched_total += line.amount
+            line_rows.append({
+                'id': line.id,
+                'reference': line.reference,
+                'amount': str(line.amount),
+                'paid_at': line.paid_at,
+                'payer_name': line.payer_name,
+                'account_number': line.account_number,
+                'imported_by': line.imported_by,
+                'imported_at': (
+                    line.imported_at.isoformat() if line.imported_at else None
+                ),
+                'status': status,
+                'matched_bill': {
+                    'id': matched_tx.id,
+                    'date': matched_tx.date,
+                    'customer_name': matched_tx.customer_display,
+                    'amount': matched_tx.amount,
+                    'reference': matched_tx.reference,
+                    'status': matched_tx.status,
+                    'payment_method': display_payment_method(
+                        matched_tx.payment_method
+                    )
+                } if matched_tx else None,
+                'matched_by': line.matched_by,
+                'matched_at': (
+                    line.matched_at.isoformat() if line.matched_at else None
+                )
+            })
+        unmatched_bills = []
+        missing_total = Decimal('0.00')
+        for transaction in paid_mpesa:
+            if transaction.id in matched_ids:
+                continue
+            try:
+                bill_amount = Decimal(str(transaction.amount))
+            except InvalidOperation:
+                bill_amount = Decimal('0.00')
+            missing_total += bill_amount
+            unmatched_bills.append({
+                'id': transaction.id,
+                'date': transaction.date,
+                'customer_name': transaction.customer_display,
+                'amount': transaction.amount,
+                'reference': transaction.reference,
+                'payment_method': display_payment_method(
+                    transaction.payment_method
+                ),
+                'confirmed_by': transaction.confirmed_by,
+                'category': transaction.category,
+                'service_summary': bill_service_names(transaction)
+            })
+        return {
+            'lines': line_rows,
+            'unmatched_bills': unmatched_bills[:250],
+            'summary': {
+                'statement_count': len(lines),
+                'statement_total': str(statement_total),
+                'matched_count': match_count,
+                'matched_total': str(matched_total),
+                'unmatched_count': unmatched_count,
+                'unmatched_total': str(unmatched_total),
+                'mismatch_count': mismatch_count,
+                'missing_bill_count': len(unmatched_bills),
+                'missing_bill_total': str(missing_total)
+            },
+            'paybill': get_setting('mpesa_paybill', PAYBILL_NUMBER)
+        }
 
     if section == 'bills':
         search = request.args.get('q', '').strip()
@@ -4174,27 +4996,13 @@ def api_portal(section):
         except (TypeError, ValueError):
             page = 1
         per_page = 25
-        query = Transaction.query
-        if search:
-            like = f'%{search.lower()}%'
-            query = query.filter(or_(
-                db.func.lower(Transaction.id).like(like),
-                db.func.lower(Transaction.customer_name).like(like),
-                db.func.lower(Transaction.category).like(like),
-                db.func.lower(Transaction.reference).like(like),
-                Transaction.date.like(like),
-                Transaction.amount.like(like)
-            ))
-        if status_filter in {'Paid', 'Pending', 'Void'}:
-            query = query.filter(Transaction.status == status_filter)
-        if date_filter and is_valid_iso_date(date_filter):
-            query = query.filter(Transaction.date.like(f'{date_filter}%'))
+        query = filtered_bills(request.args)
         total = query.count()
         pages = max(1, (total + per_page - 1) // per_page)
         page = min(page, pages)
-        bills = query.order_by(
-            Transaction.date.desc(), Transaction.id.desc()
-        ).offset((page - 1) * per_page).limit(per_page).all()
+        bills = query.offset(
+            (page - 1) * per_page
+        ).limit(per_page).all()
         return {
             'query': search,
             'status': status_filter,
@@ -4207,10 +5015,7 @@ def api_portal(section):
                 'date': bill.date,
                 'customer_name': bill.customer_display,
                 'category': bill.category,
-                'service_summary': ', '.join(
-                    f"{line.service_name} x{line.quantity}"
-                    for line in bill.lines
-                ) if bill.lines else bill.category,
+                'service_summary': bill_service_names(bill),
                 'amount': bill.amount,
                 'status': bill.status,
                 'payment_method': display_payment_method(
@@ -4684,10 +5489,7 @@ def api_portal(section):
                 'date': transaction.date,
                 'customer_name': transaction.customer_display,
                 'category': transaction.category,
-                'service_summary': ', '.join(
-                    f"{line.service_name} x{line.quantity}"
-                    for line in transaction.lines
-                ) if transaction.lines else transaction.category,
+                'service_summary': bill_service_names(transaction),
                 'guest_pax': transaction.guest_pax,
                 'amount': transaction.amount,
                 'status': transaction.status,
@@ -5121,29 +5923,7 @@ def api_portal(section):
             or (end_day - start_day).days >= 31
         ):
             return {'error': 'Attendance date range is invalid.'}, 400
-        entries = Attendance.query.filter_by(date=selected_date).all()
-        attendance_marked = Attendance.query.filter(
-            Attendance.date >= selected_date,
-            Attendance.date <= selected_end_date
-        ).first() is not None
-        return {
-            'date': selected_date,
-            'end_date': selected_end_date,
-            'max_date': max_date,
-            'attendance_marked': attendance_marked,
-            'staff': [{
-                'id': staff.id,
-                'name': staff.name,
-                'department': staff.department,
-                'attendance': next(({
-                    'status': entry.status,
-                    'hours_worked': entry.hours_worked,
-                    'is_off_day_work': entry.is_off_day_work,
-                    'is_holiday_work': entry.is_holiday_work,
-                    'notes': entry.notes or ''
-                } for entry in entries if entry.staff_id == staff.id), None)
-            } for staff in Staff.query.order_by(Staff.name).all()]
-        }
+        return attendance_register_data(selected_date, selected_end_date)
 
     if section == 'hr-report':
         start_date = request.args.get('start_date', '')
@@ -5331,11 +6111,7 @@ def api_portal(section):
                 'date': transaction.date,
                 'customer_name': transaction.customer_display,
                 'category': transaction.category,
-                'service_summary': ', '.join(
-                    f"{service_name} x{quantity}"
-                    for service_name, quantity, _ in
-                    transaction_service_lines(transaction)
-                ),
+                'service_summary': bill_service_names(transaction),
                 'amount': transaction.amount,
                 'status': transaction.status,
                 'payment_method': display_payment_method(
@@ -5483,12 +6259,23 @@ def add_inventory_item():
         location_id=location.id if location else None
     )
     db.session.add(item)
+    db.session.flush()
     if current_stock > 0:
-        db.session.flush()
         record_stock_movement(
             item, 'IN', current_stock, 'Initial Stock Opening',
             unit_cost=unit_cost, balance_after=current_stock
         )
+    log_audit_event(
+        'INVENTORY_ITEM_CREATED', 'inventory_item', item.id,
+        f"Inventory item '{item.name}' created with opening stock {current_stock}",
+        {
+            'item': item.name,
+            'category': item.category,
+            'opening_stock': float(current_stock),
+            'unit_cost': str(unit_cost) if unit_cost is not None else None,
+            'is_consumable': item.is_consumable
+        }
+    )
     db.session.commit()
 
     flash(f"Added '{name}' to inventory.", "success")
@@ -5502,6 +6289,11 @@ def toggle_inventory_item(item_id):
     if not item:
         return "Inventory item not found.", 404
     item.is_active = not item.is_active
+    log_audit_event(
+        'INVENTORY_ITEM_STATUS_CHANGED', 'inventory_item', item.id,
+        f"Inventory item '{item.name}' {'activated' if item.is_active else 'deactivated'}",
+        {'item': item.name, 'is_active': item.is_active}
+    )
     db.session.commit()
     flash(
         f"'{item.name}' {'activated' if item.is_active else 'deactivated'}.",
@@ -5538,9 +6330,16 @@ def delete_inventory_item(item_id):
             "error"
         )
         return redirect(url_for('inventory_dashboard'))
+    item_name = item.name
+    item_id = item.id
     db.session.delete(item)
+    log_audit_event(
+        'INVENTORY_ITEM_DELETED', 'inventory_item', item_id,
+        f"Inventory item '{item_name}' deleted",
+        {'item': item_name}
+    )
     db.session.commit()
-    flash(f"'{item.name}' deleted.", "success")
+    flash(f"'{item_name}' deleted.", "success")
     return redirect(url_for('inventory_dashboard'))
 
 @app.route('/inventory/<int:item_id>/edit', methods=['POST'])
@@ -5660,6 +6459,20 @@ def edit_inventory_item(item_id):
     item.is_consumable = raw_is_consumable == 'true'
     item.preferred_supplier_id = supplier.id if supplier else None
     item.location_id = location.id if location else None
+    log_audit_event(
+        'INVENTORY_ITEM_UPDATED', 'inventory_item', item.id,
+        f"Inventory item '{item.name}' updated",
+        {
+            'item': item.name,
+            'category': item.category,
+            'unit_of_measure': item.unit_of_measure,
+            'reorder_level': float(item.reorder_level),
+            'unit_cost': str(unit_cost) if unit_cost is not None else None,
+            'billing_price': str(billing_price) if billing_price is not None else None,
+            'is_consumable': item.is_consumable,
+            'location_id': item.location_id
+        }
+    )
     db.session.commit()
     flash(f"'{item.name}' updated.", "success")
     return redirect(url_for('inventory_dashboard'))
@@ -5689,6 +6502,11 @@ def set_inventory_billing(item_id):
         flash("Enter a valid guest billing price.", "error")
         return redirect(url_for('inventory_dashboard'))
     item.billing_price = price if price else None
+    log_audit_event(
+        'INVENTORY_BILLING_PRICE_UPDATED', 'inventory_item', item.id,
+        f"Guest billing price for '{item.name}' set to {price if price else 'none'}",
+        {'item': item.name, 'billing_price': str(price) if price else None}
+    )
     db.session.commit()
     flash(
         f"Guest billing price updated for '{item.name}'.",
@@ -5724,6 +6542,16 @@ def set_inventory_location(item_id):
             location_id=location.id
         )
     item.location_id = location.id
+    log_audit_event(
+        'INVENTORY_LOCATION_CHANGED', 'inventory_item', item.id,
+        f"Inventory item '{item.name}' moved to {location.name}",
+        {
+            'item': item.name,
+            'from_location_id': old_location_id,
+            'to_location_id': location.id,
+            'quantity': float(item.current_stock)
+        }
+    )
     db.session.commit()
     flash(f"'{item.name}' moved to {location.name}.", "success")
     return redirect(url_for('inventory_dashboard'))
@@ -5780,6 +6608,16 @@ def move_inventory_stock(item_id):
         unit_cost=cost, balance_after=item.current_stock,
         location_id=destination.id, reason_code='LOCATION_TRANSFER'
     )
+    log_audit_event(
+        'STOCK_LOCATION_TRANSFERRED', 'inventory_item', item.id,
+        f"Moved {quantity:.3f} {item.unit_of_measure} of {item.name} from {source.name} to {destination.name}",
+        {
+            'item': item.name,
+            'quantity': float(quantity),
+            'source_location': source.name,
+            'destination_location': destination.name
+        }
+    )
     db.session.commit()
     flash(
         f"Moved {quantity:.3f} {item.unit_of_measure} of {item.name} "
@@ -5809,6 +6647,11 @@ def edit_inventory_location(location_id):
         return redirect(url_for('inventory_dashboard'))
     location.name = name
     location.is_active = is_active
+    log_audit_event(
+        'STORE_LOCATION_UPDATED', 'inventory_location', location.id,
+        f"Store location '{name}' updated",
+        {'name': name, 'is_active': is_active}
+    )
     db.session.commit()
     flash(f"Store location '{name}' updated.", "success")
     return redirect(url_for('inventory_dashboard'))
@@ -5833,9 +6676,16 @@ def delete_inventory_location(location_id):
             "error"
         )
         return redirect(url_for('inventory_dashboard'))
+    location_name = location.name
+    location_id = location.id
     db.session.delete(location)
+    log_audit_event(
+        'STORE_LOCATION_DELETED', 'inventory_location', location_id,
+        f"Store location '{location_name}' deleted",
+        {'name': location_name}
+    )
     db.session.commit()
-    flash(f"Store location '{location.name}' deleted.", "success")
+    flash(f"Store location '{location_name}' deleted.", "success")
     return redirect(url_for('inventory_dashboard'))
 
 @app.route('/inventory/locations/add', methods=['POST'])
@@ -5852,7 +6702,14 @@ def add_inventory_location():
     if existing:
         flash("A location with this name already exists.", "error")
         return redirect(url_for('inventory_dashboard'))
-    db.session.add(InventoryLocation(name=name))
+    location = InventoryLocation(name=name)
+    db.session.add(location)
+    db.session.flush()
+    log_audit_event(
+        'STORE_LOCATION_CREATED', 'inventory_location', location.id,
+        f"Store location '{name}' created",
+        {'name': name}
+    )
     db.session.commit()
     flash(f"Store location '{name}' added.", "success")
     return redirect(url_for('inventory_dashboard'))
@@ -5945,6 +6802,19 @@ def receive_inventory_stock():
         unit_cost=receipt_unit_cost, balance_after=new_stock,
         location_id=location.id if location else None
     )
+    log_audit_event(
+        'STOCK_RECEIVED', 'inventory_item', item.id,
+        f"Received {quantity} {item.unit_of_measure} of {item.name} at {receipt_unit_cost:.2f} each",
+        {
+            'item': item.name,
+            'quantity': float(quantity),
+            'unit_cost': f"{receipt_unit_cost:.2f}",
+            'new_balance': float(new_stock),
+            'weighted_unit_cost': f"{new_cost:.2f}",
+            'reference': reference,
+            'location_id': location.id if location else None
+        }
+    )
     db.session.commit()
     destination_text = f" into {location.name}" if location else ""
     flash(
@@ -6005,9 +6875,399 @@ def adjust_inventory_stock():
         balance_after=counted_stock,
         reason_code=reason_code
     )
+    log_audit_event(
+        'STOCK_ADJUSTED', 'inventory_item', item.id,
+        f"Quick stock adjustment for {item.name}: {difference:+.3f} {item.unit_of_measure}",
+        {
+            'item': item.name,
+            'book_quantity': float(prior_stock),
+            'counted_quantity': float(counted_stock),
+            'difference': float(difference),
+            'reason_code': reason_code,
+            'reason': reason
+        }
+    )
     db.session.commit()
     flash(
         f"Stock adjusted by {difference:+.3f} {item.unit_of_measure} for {item.name}.",
+        "success"
+    )
+    return redirect(url_for('inventory_dashboard'))
+
+@app.route('/inventory/stock-counts', methods=['POST'])
+def submit_stock_count():
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+
+    raw_item_ids = request.form.getlist('item_id[]')
+    raw_counted = request.form.getlist('counted_quantity[]')
+    raw_reasons = request.form.getlist('reason_code[]')
+    raw_notes = request.form.getlist('line_note[]')
+    notes = request.form.get('notes', '').strip()
+    if len(notes) > 500:
+        flash("Stock count notes must be 500 characters or fewer.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    if not raw_item_ids:
+        flash("Add at least one counted item to the stock count.", "error")
+        return redirect(url_for('inventory_dashboard'))
+
+    def field(values, index):
+        return values[index].strip() if index < len(values) else ''
+
+    width = max(len(raw_item_ids), len(raw_counted), len(raw_reasons), len(raw_notes))
+    rows = []
+    seen_items = set()
+    for index in range(width):
+        item_raw = field(raw_item_ids, index)
+        counted_raw = field(raw_counted, index)
+        reason_raw = field(raw_reasons, index).upper() or 'COUNT_CORRECTION'
+        note = field(raw_notes, index)
+        if not item_raw and not counted_raw and not note:
+            continue
+        try:
+            item_id = int(item_raw)
+        except (TypeError, ValueError):
+            item_id = 0
+        item = db.session.get(InventoryItem, item_id) if item_id else None
+        if not item:
+            flash(f"Select a valid item on count row {index + 1}.", "error")
+            return redirect(url_for('inventory_dashboard'))
+        if item.id in seen_items:
+            flash(f"{item.name} appears more than once in the same stock count.", "error")
+            return redirect(url_for('inventory_dashboard'))
+        seen_items.add(item.id)
+        counted = parse_quantity(counted_raw, allow_zero=True)
+        if counted is None:
+            flash(f"Enter a non-negative counted quantity for {item.name}.", "error")
+            return redirect(url_for('inventory_dashboard'))
+        if reason_raw not in ADJUSTMENT_REASON_CODES:
+            flash(f"Select a valid reason code for {item.name}.", "error")
+            return redirect(url_for('inventory_dashboard'))
+        if len(note) > 500:
+            flash(f"The note for {item.name} must be 500 characters or fewer.", "error")
+            return redirect(url_for('inventory_dashboard'))
+        open_line = (
+            db.session.query(StockCountLine.id)
+            .join(StockCount, StockCountLine.stock_count_id == StockCount.id)
+            .filter(
+                StockCountLine.item_id == item.id,
+                StockCount.status == 'PENDING'
+            )
+            .first()
+        )
+        if open_line:
+            flash(
+                f"{item.name} is already on a stock count awaiting approval.",
+                "error"
+            )
+            return redirect(url_for('inventory_dashboard'))
+        cost = item_unit_cost(item)
+        difference = (counted - item.current_stock).quantize(
+            Decimal('0.001'), rounding=ROUND_HALF_UP
+        )
+        rows.append({
+            'item': item,
+            'system_quantity': item.current_stock,
+            'counted_quantity': counted,
+            'difference': difference,
+            'unit_cost': cost,
+            'value_difference': (
+                movement_value(difference, cost) if cost is not None else None
+            ),
+            'reason_code': reason_raw,
+            'note': note or None
+        })
+
+    if not rows:
+        flash("Enter at least one counted item and quantity.", "error")
+        return redirect(url_for('inventory_dashboard'))
+
+    reference = unique_reference('COUNT', StockCount)
+    stock_count = StockCount(
+        reference=reference,
+        status='PENDING',
+        notes=notes or None,
+        created_by=session.get('user')
+    )
+    for row in rows:
+        stock_count.lines.append(StockCountLine(
+            item_id=row['item'].id,
+            system_quantity=row['system_quantity'],
+            counted_quantity=row['counted_quantity'],
+            difference=row['difference'],
+            unit_cost=row['unit_cost'],
+            value_difference=row['value_difference'],
+            reason_code=row['reason_code'],
+            note=row['note']
+        ))
+    db.session.add(stock_count)
+    log_audit_event(
+        'STOCK_COUNT_SUBMITTED', 'stock_count', reference,
+        f"Stock count {reference} submitted with {len(rows)} line(s) for approval",
+        {
+            'reference': reference,
+            'notes': notes or None,
+            'lines': [{
+                'item': row['item'].name,
+                'system_quantity': float(row['system_quantity']),
+                'counted_quantity': float(row['counted_quantity']),
+                'difference': float(row['difference']),
+                'reason_code': row['reason_code']
+            } for row in rows]
+        }
+    )
+    db.session.commit()
+    flash(
+        f"Stock count {reference} submitted for approval by a second administrator.",
+        "success"
+    )
+    return redirect(url_for('inventory_dashboard'))
+
+@app.route('/inventory/stock-counts/<int:count_id>/approve', methods=['POST'])
+def approve_stock_count(count_id):
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+    stock_count = db.session.get(StockCount, count_id)
+    if not stock_count:
+        return "Stock count not found.", 404
+    if stock_count.status != 'PENDING':
+        flash("This stock count has already been processed.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    if (
+        stock_count.created_by
+        and stock_count.created_by == session.get('user')
+    ):
+        flash(
+            "A different administrator must approve this stock count.",
+            "error"
+        )
+        return redirect(url_for('inventory_dashboard'))
+    if not stock_count.lines:
+        flash("The stock count has no lines to approve.", "error")
+        return redirect(url_for('inventory_dashboard'))
+
+    items = {}
+    for line in stock_count.lines:
+        item = db.session.get(InventoryItem, line.item_id)
+        if not item:
+            flash("An item on this stock count no longer exists.", "error")
+            return redirect(url_for('inventory_dashboard'))
+        if item.current_stock != line.system_quantity:
+            flash(
+                f"Stock for {item.name} changed after the count was submitted "
+                f"(book {line.system_quantity}, now {item.current_stock}). "
+                "Reject the count and recount.",
+                "error"
+            )
+            return redirect(url_for('inventory_dashboard'))
+        items[line.id] = item
+
+    claimed = db.session.execute(
+        update(StockCount)
+        .where(
+            StockCount.id == stock_count.id,
+            StockCount.status == 'PENDING'
+        )
+        .values(
+            status='APPROVED',
+            approved_by=session.get('user'),
+            approved_at=datetime.utcnow()
+        )
+    )
+    if claimed.rowcount != 1:
+        db.session.rollback()
+        flash("This stock count was already processed.", "error")
+        return redirect(url_for('inventory_dashboard'))
+
+    adjusted = 0
+    for line in stock_count.lines:
+        item = items[line.id]
+        if line.difference == 0:
+            continue
+        updated = db.session.execute(
+            update(InventoryItem)
+            .where(
+                InventoryItem.id == item.id,
+                InventoryItem.current_stock == line.system_quantity
+            )
+            .values(current_stock=line.counted_quantity)
+        )
+        if updated.rowcount != 1:
+            db.session.rollback()
+            flash(
+                f"Stock for {item.name} changed while approving. No adjustments were posted.",
+                "error"
+            )
+            return redirect(url_for('inventory_dashboard'))
+        record_stock_movement(
+            item,
+            'ADJUSTMENT_IN' if line.difference > 0 else 'ADJUSTMENT_OUT',
+            abs(line.difference),
+            f"Stock count {stock_count.reference}",
+            unit_cost=(
+                line.unit_cost if line.unit_cost is not None
+                else item_unit_cost(item)
+            ),
+            balance_after=line.counted_quantity,
+            reason_code=line.reason_code
+        )
+        adjusted += 1
+
+    log_audit_event(
+        'STOCK_COUNT_APPROVED', 'stock_count', stock_count.reference,
+        f"Stock count {stock_count.reference} approved: {adjusted} adjustment(s) posted",
+        {
+            'reference': stock_count.reference,
+            'submitted_by': stock_count.created_by,
+            'approved_by': session.get('user'),
+            'adjustment_count': adjusted
+        }
+    )
+    db.session.commit()
+    flash(
+        f"Stock count {stock_count.reference} approved and {adjusted} "
+        "adjustment(s) posted.",
+        "success"
+    )
+    return redirect(url_for('inventory_dashboard'))
+
+@app.route('/inventory/stock-counts/<int:count_id>/reject', methods=['POST'])
+def reject_stock_count(count_id):
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+    stock_count = db.session.get(StockCount, count_id)
+    if not stock_count:
+        return "Stock count not found.", 404
+    if stock_count.status != 'PENDING':
+        flash("Only pending stock counts can be rejected.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    reason = request.form.get('reason', '').strip()
+    if not reason or len(reason) > 500:
+        flash("Provide a rejection or withdrawal reason of 500 characters or fewer.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    updated = db.session.execute(
+        update(StockCount)
+        .where(
+            StockCount.id == stock_count.id,
+            StockCount.status == 'PENDING'
+        )
+        .values(
+            status='REJECTED',
+            rejected_by=session.get('user'),
+            rejected_at=datetime.utcnow(),
+            rejection_reason=reason
+        )
+    )
+    if updated.rowcount != 1:
+        db.session.rollback()
+        flash("This stock count was already processed.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    log_audit_event(
+        'STOCK_COUNT_REJECTED', 'stock_count', stock_count.reference,
+        f"Stock count {stock_count.reference} rejected by {session.get('user')}: {reason}",
+        {'reference': stock_count.reference, 'reason': reason}
+    )
+    db.session.commit()
+    flash(f"Stock count {stock_count.reference} rejected.", "success")
+    return redirect(url_for('inventory_dashboard'))
+
+@app.route('/inventory/supplier-returns', methods=['POST'])
+def record_supplier_return():
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+
+    item_id = request.form.get('item_id', type=int)
+    supplier_id = request.form.get('supplier_id', type=int)
+    quantity = parse_quantity(request.form.get('quantity', ''))
+    credit_note_ref = request.form.get('credit_note_ref', '').strip()
+    reason = request.form.get('reason', '').strip()
+    item = db.session.get(InventoryItem, item_id) if item_id else None
+    supplier = (
+        db.session.get(Supplier, supplier_id) if supplier_id else None
+    )
+    if not item:
+        flash("Select a valid item to return.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    if supplier_id and not supplier:
+        flash("Select a valid supplier.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    if quantity is None:
+        flash("Enter a positive return quantity.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    if quantity > item.current_stock:
+        flash(
+            f"Cannot return {quantity} {item.unit_of_measure}; only "
+            f"{item.current_stock} are on hand.",
+            "error"
+        )
+        return redirect(url_for('inventory_dashboard'))
+    if not reason or len(reason) > 500:
+        flash("Provide a return reason of 500 characters or fewer.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    if len(credit_note_ref) > 100:
+        flash("Credit note reference must be 100 characters or fewer.", "error")
+        return redirect(url_for('inventory_dashboard'))
+    if credit_note_ref and SupplierReturn.query.filter(
+        SupplierReturn.item_id == item.id,
+        db.func.lower(SupplierReturn.credit_note_ref) == credit_note_ref.lower()
+    ).first():
+        flash(
+            "This credit note reference has already been recorded for this item.",
+            "error"
+        )
+        return redirect(url_for('inventory_dashboard'))
+
+    prior_stock = item.current_stock
+    new_stock = prior_stock - quantity
+    cost = item_unit_cost(item)
+    updated = db.session.execute(
+        update(InventoryItem)
+        .where(
+            InventoryItem.id == item.id,
+            InventoryItem.current_stock == prior_stock
+        )
+        .values(current_stock=new_stock)
+    )
+    if updated.rowcount != 1:
+        db.session.rollback()
+        flash("Stock changed while recording the return. Reload and try again.", "error")
+        return redirect(url_for('inventory_dashboard'))
+
+    reference = unique_reference('SRET', SupplierReturn)
+    return_record = SupplierReturn(
+        reference=reference,
+        item_id=item.id,
+        supplier_id=supplier.id if supplier else None,
+        quantity=quantity,
+        unit_cost=cost,
+        total_value=movement_value(quantity, cost),
+        credit_note_ref=credit_note_ref or None,
+        reason=reason,
+        created_by=session.get('user')
+    )
+    db.session.add(return_record)
+    record_stock_movement(
+        item, 'OUT', quantity, f"Supplier return {reference}",
+        unit_cost=cost, balance_after=new_stock,
+        reason_code='SUPPLIER_RETURN'
+    )
+    log_audit_event(
+        'SUPPLIER_RETURN_RECORDED', 'supplier_return', reference,
+        f"Supplier return {reference}: {quantity} {item.unit_of_measure} of {item.name}",
+        {
+            'reference': reference,
+            'item': item.name,
+            'quantity': float(quantity),
+            'supplier': supplier.name if supplier else None,
+            'credit_note_ref': credit_note_ref or None,
+            'reason': reason,
+            'value': str(movement_value(quantity, cost))
+        }
+    )
+    db.session.commit()
+    flash(
+        f"Supplier return {reference} recorded for {quantity} "
+        f"{item.unit_of_measure} of {item.name}.",
         "success"
     )
     return redirect(url_for('inventory_dashboard'))
@@ -6051,6 +7311,16 @@ def submit_requisition():
         status='PENDING',
         submitted_by=session.get('user')
     ))
+    log_audit_event(
+        'REQUISITION_SUBMITTED', 'inventory_item', item.id,
+        f"Requisition submitted: {quantity} {item.unit_of_measure} of {item.name} for {department.name}",
+        {
+            'item': item.name,
+            'quantity': float(quantity),
+            'department': department.name,
+            'requester': requester
+        }
+    )
     db.session.commit()
     flash("Store requisition submitted for admin approval.", "success")
     return redirect(url_for('inventory_dashboard'))
@@ -6122,6 +7392,17 @@ def approve_and_issue_requisition(req_id):
         department_id=req.department_id,
         location_id=req.location_id
     )
+    log_audit_event(
+        'REQUISITION_ISSUED', 'store_requisition', req.id,
+        f"Requisition #{req.id} approved and issued by {session.get('user')}",
+        {
+            'item': item.name,
+            'quantity': float(req.quantity),
+            'department': req.department.name,
+            'value': str(movement_value(req.quantity, unit_cost)),
+            'submitted_by': req.submitted_by
+        }
+    )
     db.session.commit()
 
     flash(
@@ -6153,6 +7434,11 @@ def reject_requisition(req_id):
     requisition.status = 'REJECTED'
     requisition.rejection_reason = reason
     requisition.rejected_by = session.get('user')
+    log_audit_event(
+        'REQUISITION_REJECTED', 'store_requisition', req_id,
+        f"Requisition #{req_id} rejected by {session.get('user')}: {reason}",
+        {'reason': reason, 'item': requisition.item.name if requisition.item else None}
+    )
     db.session.commit()
     flash(f"Requisition #{req_id} rejected.", "success")
     return redirect(url_for('inventory_dashboard'))
@@ -6226,6 +7512,17 @@ def transfer_asset():
         department_id=department.id
     )
     capitalize_tracking_asset(tracking, unit_cost)
+    log_audit_event(
+        'ASSET_ISSUED', 'asset_tracking', tracking.id,
+        f"Issued {quantity:.3f} {item.unit_of_measure} of {item.name} to {department.name} ({borrower})",
+        {
+            'item': item.name,
+            'quantity': float(quantity),
+            'department': department.name,
+            'borrower': borrower,
+            'unit_cost': str(unit_cost) if unit_cost is not None else None
+        }
+    )
     db.session.commit()
 
     flash(
@@ -6343,6 +7640,17 @@ def return_asset(track_id):
             fixed_asset.is_capitalized = False
             fixed_asset.decapitalized_at = datetime.utcnow()
 
+    log_audit_event(
+        'ASSET_RETURNED', 'asset_tracking', tracking.id,
+        f"Asset return #{tracking.id} recorded as {condition}: {tracking.quantity} {tracking.item.name}",
+        {
+            'item': tracking.item.name,
+            'quantity': float(tracking.quantity),
+            'condition': condition,
+            'inspection_notes': notes or None,
+            'borrower': tracking.borrower_name
+        }
+    )
     db.session.commit()
     return redirect(url_for('inventory_dashboard'))
 
@@ -6422,6 +7730,17 @@ def create_asset_recovery_bill(track_id):
     )
     try:
         db.session.add(receivable)
+        log_audit_event(
+            'RECOVERY_RECEIVABLE_CREATED', 'recovery_receivable', reference,
+            f"Recovery receivable {reference} raised for {tracking.borrower_name}: KSh {recovery_amount:,.2f}",
+            {
+                'reference': reference,
+                'borrower': tracking.borrower_name,
+                'amount': str(recovery_amount),
+                'basis': recovery_basis,
+                'asset_tracking_id': tracking.id
+            }
+        )
         db.session.commit()
     except IntegrityError:
         db.session.rollback()
@@ -6786,6 +8105,20 @@ def add_fixed_asset():
         created_by=session.get('user')
     )
     db.session.add(asset)
+    db.session.flush()
+    log_audit_event(
+        'FIXED_ASSET_CREATED', 'fixed_asset', asset.id,
+        f"Fixed asset {asset.asset_tag} ({asset.name}) added at KSh {asset.acquisition_cost:,.2f}",
+        {
+            'asset_tag': asset.asset_tag,
+            'name': asset.name,
+            'category': asset.category,
+            'acquisition_cost': str(asset.acquisition_cost),
+            'quantity': float(asset.quantity),
+            'useful_life_months': asset.useful_life_months,
+            'status': asset.status
+        }
+    )
     db.session.commit()
     flash(f"Fixed asset {asset.asset_tag} added to the register.", "success")
     return redirect(url_for('fixed_assets_panel'))
@@ -6871,6 +8204,19 @@ def update_fixed_asset(asset_id):
     asset.useful_life_months = useful_life_months
     asset.salvage_value = salvage_value
     asset.status = status
+    log_audit_event(
+        'FIXED_ASSET_UPDATED', 'fixed_asset', asset.id,
+        f"Fixed asset {asset.asset_tag} updated",
+        {
+            'asset_tag': asset.asset_tag,
+            'name': asset.name,
+            'status': asset.status,
+            'useful_life_months': asset.useful_life_months,
+            'salvage_value': str(asset.salvage_value),
+            'location': asset.location,
+            'custodian': asset.custodian
+        }
+    )
     db.session.commit()
     flash(f"Fixed asset {asset.asset_tag} updated.", "success")
     return redirect(url_for('fixed_assets_panel'))
@@ -6924,6 +8270,20 @@ def dispose_fixed_asset(asset_id):
     )
     asset.is_capitalized = False
     asset.decapitalized_at = datetime.utcnow()
+    log_audit_event(
+        'FIXED_ASSET_DISPOSED', 'fixed_asset', asset.id,
+        f"Fixed asset {asset.asset_tag} marked {disposal_type.lower()}: {reason}",
+        {
+            'asset_tag': asset.asset_tag,
+            'name': asset.name,
+            'disposal_type': disposal_type,
+            'disposal_date': disposal_date.isoformat(),
+            'proceeds': f"{proceeds:.2f}",
+            'net_book_value_at_disposal': str(net_book_value),
+            'gain_loss': str(asset.gain_loss_on_disposal),
+            'reason': reason
+        }
+    )
     db.session.commit()
     flash(
         f"Fixed asset {asset.asset_tag} marked {disposal_type.lower()} with "
@@ -7008,6 +8368,16 @@ def run_depreciation():
                 entry_count += 1
                 total_amount += amount
                 next_p = next_period(next_p)
+        if entry_count:
+            log_audit_event(
+                'DEPRECIATION_POSTED', 'fixed_asset', None,
+                f"Depreciation posted for {period}: {entry_count} entry(s), KSh {total_amount:,.2f}",
+                {
+                    'period': period,
+                    'entry_count': entry_count,
+                    'total_amount': str(total_amount)
+                }
+            )
         db.session.commit()
     except (IntegrityError, SQLAlchemyError):
         db.session.rollback()
@@ -7057,14 +8427,21 @@ def add_supplier():
     if existing:
         flash("A supplier with this name already exists.", "error")
         return redirect(url_for('expenses_panel'))
-    db.session.add(Supplier(
+    supplier = Supplier(
         name=name,
         contact_person=contact_person or None,
         phone=phone or None,
         email=email or None,
         address=address or None,
         payment_terms_days=payment_terms_days
-    ))
+    )
+    db.session.add(supplier)
+    db.session.flush()
+    log_audit_event(
+        'SUPPLIER_CREATED', 'supplier', supplier.id,
+        f"Supplier '{name}' added",
+        {'name': name, 'payment_terms_days': payment_terms_days}
+    )
     db.session.commit()
     flash(f"Supplier '{name}' added.", "success")
     return redirect(url_for('expenses_panel'))
@@ -7077,6 +8454,11 @@ def toggle_supplier(supplier_id):
     if not supplier:
         return "Supplier not found.", 404
     supplier.is_active = not supplier.is_active
+    log_audit_event(
+        'SUPPLIER_STATUS_CHANGED', 'supplier', supplier.id,
+        f"Supplier '{supplier.name}' {'activated' if supplier.is_active else 'deactivated'}",
+        {'name': supplier.name, 'is_active': supplier.is_active}
+    )
     db.session.commit()
     flash(
         f"Supplier '{supplier.name}' "
@@ -7170,6 +8552,22 @@ def create_reorder_lpo():
             line_total=line_total
         ))
     db.session.add(new_exp)
+    log_audit_event(
+        'REORDER_LPO_CREATED', 'expense', new_id,
+        f"Reorder LPO {new_id} created for {len(lines_data)} item(s): KSh {total_amount:,.2f}",
+        {
+            'doc_type': 'LPO',
+            'amount': str(total_amount),
+            'buyer': buyer,
+            'supplier': supplier.name if supplier else None,
+            'items': [{
+                'item_id': item.id,
+                'item': item.name,
+                'quantity': str(quantity),
+                'unit_cost': str(unit_cost)
+            } for item, quantity, unit_cost, _ in lines_data]
+        }
+    )
     db.session.commit()
     flash(f"Reorder LPO {new_id} created for {len(lines_data)} item(s).", "success")
     return redirect(url_for('expenses_panel'))
@@ -7338,6 +8736,17 @@ def create_expense_order():
             line_total=line['line_total']
         ))
     db.session.add(new_exp)
+    log_audit_event(
+        'EXPENSE_SUBMITTED', 'expense', new_id,
+        f"{stored_doc_type} {new_id} submitted for approval: KSh {total_amount:,.2f}",
+        {
+            'doc_type': stored_doc_type,
+            'amount': f"{total_amount:.2f}",
+            'supplier': supplier.name if supplier else None,
+            'caretaker': caretaker_name,
+            'logged_by': session.get('user')
+        }
+    )
     db.session.commit()
     flash(f"{stored_doc_type} {new_id} submitted for approval.", "success")
     return redirect(url_for('expenses_panel'))
@@ -7378,6 +8787,11 @@ def approve_expense(exp_id):
         db.session.rollback()
         flash("This document was already processed.", "error")
         return redirect(url_for('expenses_panel'))
+    log_audit_event(
+        'EXPENSE_APPROVED', 'expense', exp_id,
+        f"{expense.doc_type} {exp_id} approved for purchase by {session.get('user')}",
+        {'amount': expense.estimated_amount, 'prepared_by': expense.logged_by}
+    )
     db.session.commit()
     flash(f"Document {exp_id} approved for purchase.", "success")
     return redirect(url_for('expenses_panel'))
@@ -7421,6 +8835,11 @@ def reject_expense(exp_id):
         db.session.rollback()
         flash("This document was already processed.", "error")
         return redirect(url_for('expenses_panel'))
+    log_audit_event(
+        'EXPENSE_REJECTED', 'expense', exp_id,
+        f"{expense.doc_type} {exp_id} rejected by {session.get('user')}: {reason}",
+        {'reason': reason, 'amount': expense.estimated_amount}
+    )
     db.session.commit()
     flash(f"Document {exp_id} rejected.", "success")
     return redirect(url_for('expenses_panel'))
@@ -7623,6 +9042,22 @@ def receive_goods(exp_id):
         line.quantity_rejected += rejected_quantity
 
     expense.receipt_status = expense_receipt_status(expense)
+    log_audit_event(
+        'GOODS_RECEIVED', 'goods_receipt', grn_id,
+        f"Goods receipt {grn_id} recorded for {expense.id} ({len(parsed_lines)} lines)",
+        {
+            'expense_id': expense.id,
+            'supplier': expense.supplier.name if expense.supplier else None,
+            'delivery_note_ref': delivery_note_ref,
+            'lines': [{
+                'item_id': line.inventory_item_id,
+                'received': float(received_quantity),
+                'rejected': float(rejected_quantity),
+                'unit_cost': str(unit_cost),
+                'price_variance': str(price_variance)
+            } for line, received_quantity, rejected_quantity, unit_cost, price_variance, reason in parsed_lines]
+        }
+    )
     db.session.commit()
     flash(
         f"Goods receipt {grn_id} recorded for {expense.id}.",
@@ -7778,6 +9213,17 @@ def fulfill_expense(exp_id):
         transfer = db.session.get(AssetTransfer, exp.linked_transfer_id)
         if transfer:
             transfer.status = 'Resolved & Paid'
+    log_audit_event(
+        'EXPENSE_PAYMENT_RECORDED', 'expense', exp_id,
+        f"Payment of KSh {payment_amount:,.2f} recorded for {exp_id} by {session.get('user')}",
+        {
+            'amount': f"{payment_amount:.2f}",
+            'invoice_ref': invoice_ref or None,
+            'variance_reason': variance_reason or None,
+            'status_after': payment_status,
+            'receipt_file': receipt_filename
+        }
+    )
     db.session.commit()
     flash(f"Payment recorded for {exp_id}.", "success")
     return redirect(url_for('expenses_panel'))
@@ -8071,6 +9517,22 @@ def create_transfer():
             tracking, unit_cost, transfer_item_id=transfer_line.id
         )
 
+    log_audit_event(
+        'ASSET_TRANSFER_CREATED', 'asset_transfer', new_id,
+        f"Asset transfer {new_id} to {new_trf.destination} logged for {len(parsed_item_ids)} line(s)",
+        {
+            'transfer_id': new_id,
+            'origin': new_trf.origin,
+            'destination': new_trf.destination,
+            'custodian': new_trf.custodian,
+            'requested_by': new_trf.requested_by,
+            'lines': [{
+                'item_id': item_id,
+                'item': inventory_items[item_id].name,
+                'quantity': str(quantity)
+            } for item_id, quantity in zip(parsed_item_ids, parsed_quantities)]
+        }
+    )
     db.session.commit()
     flash(f"Transfer {new_id} logged.", "success")
     return redirect(url_for('transfers_panel'))
@@ -8406,6 +9868,22 @@ def return_transfer(transfer_id):
                 ),
                 location_id=return_location.id if return_location else None
             )
+    log_audit_event(
+        'ASSET_TRANSFER_RETURNED', 'asset_transfer', transfer.id,
+        f"Transfer {transfer.id} reconciled as {new_status} by {session.get('user')}",
+        {
+            'transfer_id': transfer.id,
+            'status': new_status,
+            'discrepancy_notes': discrepancy_notes or None,
+            'lines': [{
+                'name': line.name,
+                'sent': str(line.sent),
+                'returned_good': str(good),
+                'damaged': str(damaged),
+                'missing': str(missing)
+            } for line, good, damaged, missing in return_values]
+        }
+    )
     db.session.commit()
     recovery_reference = None
     if new_status == 'Discrepancy':
@@ -8416,6 +9894,17 @@ def return_transfer(transfer_id):
             receivable, recovery_error = build_transfer_recovery(transfer)
             if receivable:
                 db.session.add(receivable)
+                log_audit_event(
+                    'RECOVERY_RECEIVABLE_CREATED', 'recovery_receivable',
+                    receivable.reference,
+                    f"Recovery receivable {receivable.reference} raised for transfer {transfer.id}: KSh {receivable.amount:,.2f}",
+                    {
+                        'reference': receivable.reference,
+                        'transfer_id': transfer.id,
+                        'amount': str(receivable.amount),
+                        'basis': receivable.basis
+                    }
+                )
                 db.session.commit()
                 recovery_reference = receivable.reference
             elif recovery_error:
@@ -8463,6 +9952,18 @@ def create_recovery_bill(transfer_id):
         return redirect(url_for('transfers_panel'))
     try:
         db.session.add(receivable)
+        log_audit_event(
+            'RECOVERY_RECEIVABLE_CREATED', 'recovery_receivable',
+            receivable.reference,
+            f"Recovery receivable {receivable.reference} raised for transfer {transfer.id}: KSh {receivable.amount:,.2f}",
+            {
+                'reference': receivable.reference,
+                'transfer_id': transfer.id,
+                'borrower': transfer.custodian,
+                'amount': str(receivable.amount),
+                'basis': receivable.basis
+            }
+        )
         db.session.commit()
     except IntegrityError:
         db.session.rollback()
@@ -8558,6 +10059,18 @@ def settle_recovery_receivable(receivable_id):
     ))
     if new_status == 'SETTLED':
         resolve_transfer_recovery(receivable, 'Resolved & Paid')
+    log_audit_event(
+        'RECOVERY_SETTLED', 'recovery_receivable', receivable.id,
+        f"Recovery settlement of KSh {amount:,.2f} recorded against {receivable.reference}",
+        {
+            'reference': receivable.reference,
+            'amount': f"{amount:.2f}",
+            'method': method,
+            'reference_code': reference or None,
+            'status_after': new_status,
+            'borrower': receivable.borrower_name
+        }
+    )
     db.session.commit()
     flash(
         f"Settlement of {amount:,.2f} recorded against {receivable.reference}.",
@@ -8584,9 +10097,51 @@ def write_off_recovery_receivable(receivable_id):
     receivable.written_off_by = session.get('user')
     receivable.write_off_reason = reason
     resolve_transfer_recovery(receivable, 'Resolved')
+    log_audit_event(
+        'RECOVERY_WRITTEN_OFF', 'recovery_receivable', receivable.id,
+        f"Recovery receivable {receivable.reference} written off: {reason}",
+        {
+            'reference': receivable.reference,
+            'outstanding_balance': str(receivable.balance),
+            'reason': reason,
+            'borrower': receivable.borrower_name
+        }
+    )
     db.session.commit()
     flash(f"Recovery receivable {receivable.reference} written off.", "success")
     return redirect(url_for('recovery_receivables_panel'))
+
+@app.route('/export_audit_log_csv')
+def export_audit_log_csv():
+    if 'user' not in session or session.get('role') != 'admin':
+        return redirect(url_for('login'))
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow([
+        'Timestamp', 'Actor', 'Action', 'Entity Type', 'Entity ID',
+        'Summary', 'Details'
+    ])
+    for entry in filtered_audit_logs(request.args).limit(10000).all():
+        writer.writerow([
+            spreadsheet_safe_cell(cell)
+            for cell in (
+                entry.created_at.isoformat() if entry.created_at else '',
+                entry.actor or '',
+                entry.action,
+                entry.entity_type,
+                entry.entity_id or '',
+                entry.summary,
+                entry.details or ''
+            )
+        ])
+    return Response(
+        output.getvalue(),
+        mimetype='text/csv',
+        headers={
+            'Content-Disposition':
+            'attachment;filename=thika_gymkhana_audit_log.csv'
+        }
+    )
 
 @app.route('/export_ap_aging_csv')
 def export_ap_aging_csv():
@@ -8693,6 +10248,79 @@ def export_recovery_receivables_csv():
         }
     )
 
+ATTENDANCE_STATUSES = ('PRESENT', 'ABSENT', 'LATE', 'LEAVE')
+
+def attendance_register_data(selected_date, selected_end_date):
+    """Attendance register for the selected date or inclusive date range."""
+    max_date = datetime.now().strftime('%Y-%m-%d')
+    start_day = datetime.strptime(selected_date, '%Y-%m-%d').date()
+    end_day = datetime.strptime(selected_end_date, '%Y-%m-%d').date()
+    attendance_dates = [
+        (start_day + timedelta(days=offset)).isoformat()
+        for offset in range((end_day - start_day).days + 1)
+    ]
+    range_entries = Attendance.query.filter(
+        Attendance.date >= selected_date,
+        Attendance.date <= selected_end_date
+    ).order_by(Attendance.date, Attendance.staff_id).all()
+    entries_by_date = {}
+    for entry in range_entries:
+        entries_by_date.setdefault(entry.date, []).append(entry)
+    selected_entries = {
+        entry.staff_id: entry
+        for entry in entries_by_date.get(selected_date, [])
+    }
+    staff_records = Staff.query.order_by(Staff.name).all()
+    staff_list = []
+    existing_log = {}
+    for staff in staff_records:
+        entry = selected_entries.get(staff.id)
+        attendance = None
+        if entry:
+            attendance = {
+                'status': entry.status,
+                'hours_worked': entry.hours_worked,
+                'is_off_day_work': entry.is_off_day_work,
+                'is_holiday_work': entry.is_holiday_work,
+                'notes': entry.notes or ''
+            }
+            existing_log[staff.id] = attendance
+        staff_list.append({
+            'id': staff.id,
+            'name': staff.name,
+            'department': staff.department,
+            'attendance': attendance
+        })
+    staff_count = len(staff_records)
+    dates = []
+    for attendance_date in attendance_dates:
+        day_entries = entries_by_date.get(attendance_date, [])
+        dates.append({
+            'date': attendance_date,
+            'marked': bool(day_entries),
+            'count': len(day_entries),
+            'complete': bool(staff_count) and len(day_entries) >= staff_count
+        })
+    return {
+        'date': selected_date,
+        'end_date': selected_end_date,
+        'max_date': max_date,
+        'attendance_marked': bool(range_entries),
+        'dates': dates,
+        'marked_dates': [day['date'] for day in dates if day['marked']],
+        'staff': staff_list,
+        'existing_log': existing_log,
+        'entries': [{
+            'date': entry.date,
+            'staff_id': entry.staff_id,
+            'status': entry.status,
+            'hours_worked': entry.hours_worked,
+            'is_off_day_work': entry.is_off_day_work,
+            'is_holiday_work': entry.is_holiday_work,
+            'notes': entry.notes or ''
+        } for entry in range_entries]
+    }
+
 @app.route('/hr/attendance', methods=['GET', 'POST'])
 def daily_attendance():
     if 'user' not in session:
@@ -8703,7 +10331,6 @@ def daily_attendance():
     ):
         return render_template('react_app.html')
 
-    staff_list = Staff.query.all()
     max_date = datetime.now().strftime('%Y-%m-%d')
     selected_date = (
         request.form.get('date') if request.method == 'POST'
@@ -8734,32 +10361,46 @@ def daily_attendance():
             flash("Attendance can be marked for a maximum of 31 days at a time.", "error")
             return redirect(url_for('daily_attendance', date=selected_date))
 
-        attendance_dates = [
-            (start_day + timedelta(days=offset)).isoformat()
-            for offset in range((end_day - start_day).days + 1)
-        ]
-
-        existing_date = Attendance.query.filter(
-            Attendance.date.in_(attendance_dates)
-        ).with_entities(Attendance.date).first()
-        if existing_date:
-            flash(
-                f"Attendance for {existing_date[0]} has already been marked. "
-                "No dates in this range were saved.",
-                "error"
-            )
-            return redirect(url_for(
-                'daily_attendance', date=selected_date, end_date=end_date
-            ))
+        staff_list = Staff.query.order_by(Staff.name).all()
         if not staff_list:
             flash("Add staff before marking attendance.", "error")
             return redirect(url_for(
                 'daily_attendance', date=selected_date, end_date=end_date
             ))
 
+        attendance_dates = [
+            (start_day + timedelta(days=offset)).isoformat()
+            for offset in range((end_day - start_day).days + 1)
+        ]
+        existing_entries = Attendance.query.filter(
+            Attendance.date.in_(attendance_dates)
+        ).all()
+        existing_by_date = {}
+        for entry in existing_entries:
+            existing_by_date.setdefault(entry.date, {})[entry.staff_id] = entry
+        update_existing = (
+            request.form.get('update_existing') or ''
+        ).strip().lower() in {'on', '1', 'true', 'yes'}
+        dates_to_write = []
+        skipped_dates = []
+        for attendance_date in attendance_dates:
+            if attendance_date in existing_by_date and not update_existing:
+                skipped_dates.append(attendance_date)
+            else:
+                dates_to_write.append(attendance_date)
+        if not dates_to_write:
+            flash(
+                f"Attendance for {skipped_dates[0]} has already been marked. "
+                "No dates were changed. Select update to correct saved records.",
+                "error"
+            )
+            return redirect(url_for(
+                'daily_attendance', date=selected_date, end_date=end_date
+            ))
+
         staff_attendance = []
         for staff in staff_list:
-            status = request.form.get(f'status_{staff.id}', '')
+            status = (request.form.get(f'status_{staff.id}') or '').strip().upper()
             hours_value = request.form.get(f'hours_{staff.id}', '')
             try:
                 hours = float(hours_value)
@@ -8769,7 +10410,7 @@ def daily_attendance():
                     'daily_attendance', date=selected_date, end_date=end_date
                 ))
             if (
-                status not in {'PRESENT', 'ABSENT', 'LATE', 'LEAVE'}
+                status not in ATTENDANCE_STATUSES
                 or not math.isfinite(hours) or not 0 <= hours <= 24
             ):
                 flash(f"Enter a valid attendance status and hours for {staff.name}.", "error")
@@ -8784,23 +10425,34 @@ def daily_attendance():
                 request.form.get(f'holiday_{staff.id}') == 'on',
                 request.form.get(f'notes_{staff.id}', '').strip()
             ))
-        entries = [
-            Attendance(
-                date=attendance_date,
-                staff_id=staff_id,
-                status=status,
-                hours_worked=hours,
-                is_off_day_work=is_off_day_work,
-                is_holiday_work=is_holiday_work,
-                notes=notes
-            )
-            for attendance_date in attendance_dates
+
+        created = 0
+        updated = 0
+        for attendance_date in dates_to_write:
+            day_existing = existing_by_date.get(attendance_date, {})
             for (
                 staff_id, status, hours, is_off_day_work,
                 is_holiday_work, notes
-            ) in staff_attendance
-        ]
-        db.session.add_all(entries)
+            ) in staff_attendance:
+                entry = day_existing.get(staff_id)
+                if entry is not None:
+                    entry.status = status
+                    entry.hours_worked = hours
+                    entry.is_off_day_work = is_off_day_work
+                    entry.is_holiday_work = is_holiday_work
+                    entry.notes = notes
+                    updated += 1
+                else:
+                    db.session.add(Attendance(
+                        date=attendance_date,
+                        staff_id=staff_id,
+                        status=status,
+                        hours_worked=hours,
+                        is_off_day_work=is_off_day_work,
+                        is_holiday_work=is_holiday_work,
+                        notes=notes
+                    ))
+                    created += 1
         try:
             db.session.commit()
         except IntegrityError:
@@ -8813,10 +10465,22 @@ def daily_attendance():
             return redirect(url_for(
                 'daily_attendance', date=selected_date, end_date=end_date
             ))
-        flash(
-            f"Attendance saved for {selected_date} through {end_date}.",
-            "success"
-        )
+        if skipped_dates:
+            flash(
+                f"Attendance saved for {created} record(s) on {len(dates_to_write)} date(s). "
+                f"{len(skipped_dates)} already-marked date(s) were left unchanged.",
+                "success"
+            )
+        elif updated:
+            flash(
+                f"Attendance updated for {selected_date} through {end_date}.",
+                "success"
+            )
+        else:
+            flash(
+                f"Attendance saved for {selected_date} through {end_date}.",
+                "success"
+            )
         return redirect(url_for(
             'daily_attendance', date=selected_date, end_date=end_date
         ))
@@ -8832,23 +10496,101 @@ def daily_attendance():
     if (end_day - start_day).days >= 31:
         return "Attendance can be viewed for a maximum of 31 days at a time.", 400
 
-    existing_log = {a.staff_id: {'status': a.status, 'hours_worked': a.hours_worked, 'is_off_day_work': a.is_off_day_work, 'is_holiday_work': a.is_holiday_work, 'notes': a.notes} for a in Attendance.query.filter_by(date=selected_date).all()}
-    attendance_marked = Attendance.query.filter(
-        Attendance.date >= selected_date,
-        Attendance.date <= selected_end_date
-    ).first() is not None
-
+    register = attendance_register_data(selected_date, selected_end_date)
     return render_template(
         'hr_attendance.html',
-        staff_list=[{'id': s.id, 'name': s.name, 'department': s.department} for s in staff_list],
-        selected_date=selected_date,
-        selected_end_date=selected_end_date,
-        max_date=max_date,
-        existing_log=existing_log,
-        attendance_marked=attendance_marked,
+        staff_list=register['staff'],
+        selected_date=register['date'],
+        selected_end_date=register['end_date'],
+        max_date=register['max_date'],
+        existing_log=register['existing_log'],
+        attendance_marked=register['attendance_marked'],
+        range_dates=register['dates'],
+        marked_dates=register['marked_dates'],
         user=session.get('user'),
         role=session.get('role')
     )
+
+@app.route('/api/hr/attendance/mark', methods=['POST'])
+def api_mark_attendance():
+    if 'user' not in session:
+        return {'error': 'Authentication required.'}, 401
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return {'error': 'Invalid attendance request.'}, 400
+    date_value = payload.get('date')
+    staff_id = payload.get('staff_id')
+    if not is_valid_iso_date(date_value or ''):
+        return {'error': 'Date must use YYYY-MM-DD format.'}, 400
+    if date_value > datetime.now().strftime('%Y-%m-%d'):
+        return {'error': 'Attendance cannot be recorded for a future date.'}, 400
+    staff = db.session.get(Staff, staff_id) if staff_id else None
+    if not staff:
+        return {'error': 'Staff member not found.'}, 404
+    entry = Attendance.query.filter_by(
+        date=date_value, staff_id=staff.id
+    ).first()
+    if payload.get('action') == 'delete':
+        if entry is not None:
+            db.session.delete(entry)
+            db.session.commit()
+            return {
+                'message': f'Attendance cleared for {staff.name} on {date_value}.',
+                'entry': None
+            }
+        return {'message': 'No attendance record to clear.', 'entry': None}
+
+    status = (payload.get('status') or '').strip().upper()
+    try:
+        hours = float(payload.get('hours_worked'))
+    except (TypeError, ValueError):
+        return {'error': 'Enter valid hours worked.'}, 400
+    if (
+        status not in ATTENDANCE_STATUSES
+        or not math.isfinite(hours) or not 0 <= hours <= 24
+    ):
+        return {'error': 'Enter a valid attendance status and hours (0-24).'}, 400
+    notes = str(payload.get('notes') or '').strip()
+    is_off_day_work = bool(payload.get('is_off_day_work'))
+    is_holiday_work = bool(payload.get('is_holiday_work'))
+    created = entry is None
+    if created:
+        entry = Attendance(
+            date=date_value,
+            staff_id=staff.id,
+            status=status,
+            hours_worked=hours,
+            is_off_day_work=is_off_day_work,
+            is_holiday_work=is_holiday_work,
+            notes=notes
+        )
+        db.session.add(entry)
+    else:
+        entry.status = status
+        entry.hours_worked = hours
+        entry.is_off_day_work = is_off_day_work
+        entry.is_holiday_work = is_holiday_work
+        entry.notes = notes
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return {
+            'error': 'Attendance changed elsewhere. Refresh and try again.'
+        }, 409
+    return {
+        'message': f'{staff.name}: {status} saved for {date_value}.',
+        'created': created,
+        'entry': {
+            'date': entry.date,
+            'staff_id': entry.staff_id,
+            'status': entry.status,
+            'hours_worked': entry.hours_worked,
+            'is_off_day_work': entry.is_off_day_work,
+            'is_holiday_work': entry.is_holiday_work,
+            'notes': entry.notes or ''
+        }
+    }
 
 @app.route('/hr/staff/add', methods=['GET', 'POST'])
 def add_staff():
@@ -8991,6 +10733,59 @@ def excel_download(filename, headers, rows):
         content,
         mimetype='application/vnd.ms-excel',
         headers={'Content-Disposition': f'attachment; filename={filename}'}
+    )
+
+@app.route('/bills/export/csv')
+def export_bills_csv():
+    if 'user' not in session:
+        return redirect(url_for('login'))
+    bills = filtered_bills(request.args).all()
+    stamp = datetime.now().strftime('%Y%m%d-%H%M')
+    return csv_download(
+        f'bills-{stamp}.csv', BILL_EXPORT_HEADERS, bill_export_rows(bills)
+    )
+
+@app.route('/bills/export/xlsx')
+def export_bills_xlsx():
+    if 'user' not in session:
+        return redirect(url_for('login'))
+    bills = filtered_bills(request.args).all()
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = 'Bills'
+    header_fill = PatternFill('solid', fgColor='1D3FA6')
+    header_font = Font(color='FFFFFF', bold=True)
+    for column, label in enumerate(BILL_EXPORT_HEADERS, start=1):
+        cell = sheet.cell(row=1, column=column, value=label)
+        cell.fill = header_fill
+        cell.font = header_font
+        sheet.column_dimensions[cell.column_letter].width = max(
+            14, len(label) + 4
+        )
+    amount_column = BILL_EXPORT_HEADERS.index('Amount') + 1
+    for row in bill_export_rows(bills):
+        sheet.append([
+            spreadsheet_safe_cell(value) if isinstance(value, str) else value
+            for value in row
+        ])
+        try:
+            amount_cell = sheet.cell(
+                row=sheet.max_row, column=amount_column,
+                value=float(Decimal(str(row[amount_column - 1])))
+            )
+            amount_cell.number_format = '#,##0.00'
+        except (InvalidOperation, TypeError, ValueError):
+            pass
+    sheet.freeze_panes = 'A2'
+    output = io.BytesIO()
+    workbook.save(output)
+    stamp = datetime.now().strftime('%Y%m%d-%H%M')
+    return Response(
+        output.getvalue(),
+        mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        headers={
+            'Content-Disposition': f'attachment;filename=bills-{stamp}.xlsx'
+        }
     )
 
 @app.route('/hr/export/csv')

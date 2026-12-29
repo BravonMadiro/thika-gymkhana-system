@@ -75,8 +75,14 @@ function App() {
       const state = await getJson('/api/bootstrap');
       setIdentity(state);
       setSummary(state);
-      setError('');
-      if (state.messages?.length) setNotice(state.messages[state.messages.length - 1].message);
+      const lastMessage = state.messages?.[state.messages.length - 1];
+      if (lastMessage?.category === 'error') {
+        setError(lastMessage.message);
+        setNotice('');
+      } else {
+        setError('');
+        if (lastMessage) setNotice(lastMessage.message);
+      }
     } catch (loadError) {
       setIdentity(null);
       setError(loadError.message === 'Please sign in.' ? '' : loadError.message);
@@ -106,11 +112,13 @@ function App() {
       '/hr/attendance': 'attendance',
       '/hr/report': 'hr-report',
       '/analytics': 'sales-analytics',
-      '/shift_report': 'shift-report'
+      '/shift_report': 'shift-report',
+      '/mpesa-reconciliation': 'mpesa-reconciliation',
+      '/audit-log': 'audit-log'
     };
     let url = portalMatch[pagePath] ? `/api/portal/${portalMatch[pagePath]}` : '';
     const query = new URLSearchParams(new URL(path, window.location.origin).search);
-    if (pagePath === '/hr/attendance' || pagePath === '/hr/report' || pagePath === '/expenses' || pagePath === '/analytics' || pagePath === '/shift_report') {
+    if (pagePath === '/hr/attendance' || pagePath === '/hr/report' || pagePath === '/expenses' || pagePath === '/analytics' || pagePath === '/shift_report' || pagePath === '/audit-log' || pagePath === '/mpesa-reconciliation') {
       if (query.size) url += `?${query.toString()}`;
     }
     const staffMatch = pagePath.match(/^\/hr\/staff\/([^/]+)$/);
@@ -199,7 +207,11 @@ function App() {
         '/hr/attendance': 'attendance',
         '/hr/report': 'hr-report',
         '/analytics': 'sales-analytics',
-        '/shift_report': 'shift-report'
+        '/shift_report': 'shift-report',
+        '/fixed_assets': 'fixed-assets',
+        '/recovery_receivables': 'recovery-receivables',
+        '/mpesa-reconciliation': 'mpesa-reconciliation',
+        '/audit-log': 'audit-log'
       };
       if (portalPages[currentPath]) {
         const query = window.location.search;
@@ -241,7 +253,7 @@ function App() {
       <main className={`workspace club-workspace ${isInventory ? 'inventory-workspace' : ''}`}>
         <div className="topbar">
           <button className="icon-button mobile-menu" onClick={() => setSidebarOpen(true)} aria-label="Open navigation"><Menu size={20} /></button>
-          <a href="/bills" className="search-box" onClick={(event) => { event.preventDefault(); navigate('/bills'); }}><Search size={17} /><span>Search bills</span></a>
+          <p className="topbar-date">{new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}</p>
           <div className="topbar-user"><span>{identity.display_name || identity.user}</span><span className="avatar">{(identity.display_name || identity.user || 'U').slice(0, 1).toUpperCase()}</span></div>
         </div>
         {error && <div className="alert alert-error" role="alert">{error}<button onClick={() => setError('')} aria-label="Dismiss"><X size={16} /></button></div>}
@@ -279,7 +291,9 @@ function Sidebar({ open, onClose, active, navigate, onLogout, role }) {
       ...(role === 'admin' ? [
         { id: '/admin', label: 'User administration', href: '/admin', icon: Users },
         { id: '/manage_services', label: 'Service pricing', href: '/manage_services', icon: Settings },
-        { id: '/admin/legacy-bills', label: 'Legacy bills', href: '/admin/legacy-bills', icon: FileBarChart2 }
+        { id: '/admin/legacy-bills', label: 'Legacy bills', href: '/admin/legacy-bills', icon: FileBarChart2 },
+        { id: '/mpesa-reconciliation', label: 'M-Pesa reconciliation', href: '/mpesa-reconciliation', icon: CircleDollarSign },
+        { id: '/audit-log', label: 'Audit trail', href: '/audit-log', icon: ShieldCheck }
       ] : [])
     ] }
   ];
@@ -314,7 +328,7 @@ function isReactPath(path) {
     '/manage_services', '/admin/legacy-bills', '/procurement_analytics', '/fixed_assets',
     '/recovery_receivables',
     '/hr/attendance', '/hr/staff/add', '/hr/report', '/analytics',
-    '/shift_report'].includes(path) ||
+    '/shift_report', '/mpesa-reconciliation', '/audit-log'].includes(path) ||
     /^\/hr\/staff\/[^/]+$/.test(path);
 }
 
@@ -322,7 +336,7 @@ function Overview({ summary, navigate, onSubmit }) {
   return (
     <section className="page-content">
       <header className="page-heading">
-        <div className="club-heading"><div className="club-emblem">TGC</div><div><h1>Operational dashboard</h1><p>{summary?.date ? new Date(`${summary.date}T00:00:00`).toLocaleDateString('en-GB', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }) : 'Club operations'}</p></div></div>
+        <div className="club-heading"><div className="club-emblem">TGC</div><div><h1>Operational dashboard</h1><p>{summary ? 'Today at a glance' : 'Club operations'}</p></div></div>
         <div className="header-actions"><button className="secondary-button" onClick={() => window.print()}><Printer size={16} /> Print</button><button className="secondary-button" onClick={() => window.location.href = '/export_csv'}><ArrowDownToLine size={16} /> Export</button></div>
       </header>
       <div className="metric-grid">
@@ -367,6 +381,115 @@ function Metric({ icon: Icon, color, label, value, detail, unit }) {
   return <article className="metric-card"><div className={`metric-icon ${color}`}><Icon size={19} /></div><div className="metric-copy"><span>{label}</span><strong>{unit && <span className="metric-unit">{unit}</span>}{value}</strong><small>{detail}</small></div></article>;
 }
 
+function AuditLogPage({ data, navigate }) {
+  const payload = data || {};
+  const filters = payload.filters || {};
+  const total = payload.total || 0;
+  const page = payload.page || 1;
+  const pages = payload.pages || 1;
+  const queryFor = (nextPage) => {
+    const params = new URLSearchParams();
+    if (filters.q) params.set('q', filters.q);
+    if (filters.action) params.set('action', filters.action);
+    if (filters.entity_type) params.set('entity_type', filters.entity_type);
+    if (nextPage && nextPage > 1) params.set('page', String(nextPage));
+    const query = params.toString();
+    return query ? `/audit-log?${query}` : '/audit-log';
+  };
+  const exportQuery = queryFor(1).split('?')[1] || '';
+  return <section className="page-content">
+    <PortalHeader
+      title="Financial and stock audit trail"
+      description="Immutable record of bills, payments, stock movements, approvals, asset changes, and recoveries"
+      actions={<a className="secondary-button" href={`/export_audit_log_csv${exportQuery ? `?${exportQuery}` : ''}`}><ArrowDownToLine size={16} /> Export CSV</a>}
+    />
+    <section className="section-card">
+      <form method="get" action="/audit-log" className="audit-filter-bar">
+        <label>Search<input name="q" defaultValue={filters.q || ''} placeholder="Actor, action, entity, ID, or summary" /></label>
+        <label>Action<select name="action" defaultValue={filters.action || ''}><option value="">All actions</option>{(payload.actions || []).map((action) => <option key={action} value={action}>{action.replaceAll('_', ' ')}</option>)}</select></label>
+        <label>Entity<select name="entity_type" defaultValue={filters.entity_type || ''}><option value="">All entity types</option>{(payload.entity_types || []).map((entity) => <option key={entity} value={entity}>{entity.replaceAll('_', ' ')}</option>)}</select></label>
+        <div className="audit-filter-actions"><button className="secondary-button" type="submit"><Search size={15} /> Filter</button><a className="text-button" href="/audit-log">Clear</a></div>
+      </form>
+    </section>
+    <section className="section-card">
+      <div className="section-title"><div><span className="section-index">01</span><div><h2>Control events</h2><p>{total ? `${total} matching event${total === 1 ? '' : 's'} · page ${page} of ${pages}` : 'No control events match this filter'}</p></div></div></div>
+      <div className="table-wrap"><table><thead><tr><th>When</th><th>Actor</th><th>Action</th><th>Entity</th><th>Summary</th><th>Details</th></tr></thead><tbody>
+        {(payload.entries || []).length ? payload.entries.map((entry) => <tr key={entry.id}>
+          <td>{entry.created_at ? new Date(entry.created_at).toLocaleString('en-GB') : '—'}</td>
+          <td>{entry.actor || 'system'}</td>
+          <td><span className="type-pill">{entry.action.replaceAll('_', ' ')}</span></td>
+          <td>{entry.entity_type ? entry.entity_type.replaceAll('_', ' ') : '—'}{entry.entity_id ? <small className="mono">{entry.entity_id}</small> : null}</td>
+          <td>{entry.summary}</td>
+          <td>{entry.details ? <details className="audit-detail"><summary>View</summary><pre>{typeof entry.details === 'string' ? entry.details : JSON.stringify(entry.details, null, 2)}</pre></details> : <span className="muted">—</span>}</td>
+        </tr>) : <EmptyRow columns={6} text="No audit log entries match this filter." />}
+      </tbody></table></div>
+      {pages > 1 && <div className="audit-pagination"><button type="button" className="secondary-button" disabled={page <= 1} onClick={() => navigate(queryFor(page - 1))}>Previous</button><span className="muted">Page {page} of {pages}</span><button type="button" className="secondary-button" disabled={page >= pages} onClick={() => navigate(queryFor(page + 1))}>Next</button></div>}
+    </section>
+  </section>;
+}
+
+function MpesaReconciliationPage({ data, role, onSubmit, navigate }) {
+  const payload = data || {};
+  const summary = payload.summary || {};
+  const lines = payload.lines || [];
+  const unmatchedBills = payload.unmatched_bills || [];
+  if (role !== 'admin') return <section className="page-content"><div className="section-card"><p>Administrator access is required for M-Pesa reconciliation.</p></div></section>;
+  return <section className="page-content">
+    <PortalHeader
+      title="M-Pesa statement reconciliation"
+      description={`Match paid M-Pesa guest bills against the club paybill ${payload.paybill || ''} statement`}
+      actions={<>
+        <a className="secondary-button" href="/mpesa-reconciliation/template"><ArrowDownToLine size={16} /> Statement template</a>
+        <a className="secondary-button" href="/export_csv"><ArrowDownToLine size={16} /> Bills export</a>
+      </>}
+    />
+    <div className="metric-grid">
+      <Metric icon={CircleDollarSign} color="green" label="Statement lines" value={summary.statement_count ?? 0} detail={`Total ${currency.format(Number(summary.statement_total || 0))}`} />
+      <Metric icon={Check} color="blue" label="Matched" value={summary.matched_count ?? 0} detail={`${currency.format(Number(summary.matched_total || 0))} matched`} />
+      <Metric icon={Activity} color="amber" label="Unresolved statement lines" value={summary.unmatched_count ?? 0} detail={`${summary.mismatch_count ?? 0} amount mismatch · ${currency.format(Number(summary.unmatched_total || 0))}`} />
+      <Metric icon={CircleDollarSign} color="red" label="Paid bills not on statement" value={summary.missing_bill_count ?? 0} detail={`${currency.format(Number(summary.missing_bill_total || 0))} awaiting statement`} />
+    </div>
+    <section className="section-card">
+      <div className="section-title"><div><span className="section-index">01</span><div><h2>Import M-Pesa statement</h2><p>Upload the paybill CSV statement. Rows are matched automatically by receipt reference and exact amount; duplicates are skipped.</p></div></div></div>
+      <form action="/mpesa-reconciliation/import" method="post" encType="multipart/form-data" onSubmit={onSubmit} className="reconciliation-upload">
+        <label>Statement CSV file<input type="file" name="file" accept=".csv,text/csv" required /></label>
+        <button className="primary-button" type="submit"><ArrowDownToLine size={16} /> Import statement</button>
+      </form>
+    </section>
+    <section className="section-card">
+      <div className="section-title"><div><span className="section-index">02</span><div><h2>Statement lines</h2><p>Unmatched lines can be matched manually to a paid M-Pesa bill with the same amount</p></div></div></div>
+      <div className="table-wrap"><table><thead><tr><th>Receipt / reference</th><th>Payment date</th><th>Payer / account</th><th className="num">Amount</th><th>Status</th><th>Matched bill</th><th>Actions</th></tr></thead><tbody>
+        {lines.length ? lines.map((line) => {
+          const candidates = unmatchedBills.filter((bill) => Number(bill.amount) === Number(line.amount));
+          return <tr key={line.id}>
+            <td className="mono">{line.reference}<small>{line.imported_by ? `Imported by ${line.imported_by}` : ''}</small></td>
+            <td>{line.paid_at || '—'}<small>{line.imported_at ? `Imported ${formatDate(line.imported_at)}` : ''}</small></td>
+            <td>{line.payer_name || '—'}<small>{line.account_number || ''}</small></td>
+            <td className="num">{currency.format(Number(line.amount))}</td>
+            <td><Status value={line.status} /></td>
+            <td>{line.matched_bill ? <><a href={`/invoice/${line.matched_bill.id}`} className="text-button">{line.matched_bill.id}</a><small>{line.matched_bill.customer_name} · {line.matched_bill.reference}</small>{line.matched_by && <small>Matched by {line.matched_by}</small>}</> : <span className="muted">Not matched</span>}</td>
+            <td>{line.matched_bill ? <form action={`/mpesa-reconciliation/${line.id}/unmatch`} method="post" onSubmit={onSubmit}><button className="text-button danger-text">Unmatch</button></form> : <form action={`/mpesa-reconciliation/${line.id}/match`} method="post" onSubmit={onSubmit} className="reconciliation-match-form">{candidates.length ? <><select name="transaction_id" required defaultValue=""><option value="">Select paid bill</option>{candidates.map((bill) => <option key={bill.id} value={bill.id}>{bill.id} · {bill.customer_name} · {bill.reference}</option>)}</select><button className="text-button success-text">Match</button></> : <span className="muted">No paid bill with this amount</span>}</form>}</td>
+          </tr>;
+        }) : <EmptyRow columns={7} text="No statement lines imported yet." />}
+      </tbody></table></div>
+    </section>
+    <section className="section-card">
+      <div className="section-title"><div><span className="section-index">03</span><div><h2>Paid M-Pesa bills not yet on the statement</h2><p>Confirm these receipts appear in the M-Pesa statement and import the missing lines</p></div></div></div>
+      <div className="table-wrap"><table><thead><tr><th>Bill</th><th>Date</th><th>Guest</th><th>Service</th><th className="num">Amount</th><th>Reference</th><th>Confirmed by</th></tr></thead><tbody>
+        {unmatchedBills.length ? unmatchedBills.map((bill) => <tr key={bill.id}>
+          <td className="mono"><a href={`/invoice/${bill.id}`}>{bill.id}</a></td>
+          <td>{formatDate(bill.date)}</td>
+          <td>{bill.customer_name}</td>
+          <td>{bill.service_summary || bill.category}</td>
+          <td className="num">{currency.format(Number(bill.amount))}</td>
+          <td className="mono">{bill.reference || '—'}</td>
+          <td>{bill.confirmed_by || '—'}</td>
+        </tr>) : <EmptyRow columns={7} text="Every paid M-Pesa bill is matched to a statement line." />}
+      </tbody></table></div>
+    </section>
+  </section>;
+}
+
 function PortalRouter({ path, portal, summary, role, user, navigate, onSubmit }) {
   if (path === '/') return <Overview summary={summary} navigate={navigate} onSubmit={onSubmit} />;
   if (path === '/expenses') return <ExpensesPage data={portal} role={role} user={user} navigate={navigate} onSubmit={onSubmit} />;
@@ -385,12 +508,14 @@ function PortalRouter({ path, portal, summary, role, user, navigate, onSubmit })
   if (path === '/hr/report') return <HrReportPage data={portal} navigate={navigate} />;
   if (path === '/analytics') return <SalesAnalyticsPage data={portal} role={role} onSubmit={onSubmit} navigate={navigate} />;
   if (path === '/shift_report') return <ShiftReportPage data={portal} navigate={navigate} />;
+  if (path === '/mpesa-reconciliation') return <MpesaReconciliationPage data={portal} role={role} onSubmit={onSubmit} navigate={navigate} />;
+  if (path === '/audit-log') return <AuditLogPage data={portal} navigate={navigate} />;
   if (path.startsWith('/hr/staff/')) return <StaffLedgerPage data={portal} navigate={navigate} />;
   return <section className="page-content"><div className="section-card"><p>This screen is not available.</p></div></section>;
 }
 
 function PortalHeader({ title, description, actions }) {
-  return <header className="page-heading"><div className="club-heading"><div className="club-emblem">TGC</div><div><h1>{title}</h1><p>{description}</p></div></div><div className="header-actions">{actions}</div></header>;
+  return <header className="page-heading"><div className="club-heading"><div className="club-emblem">TGC</div><div><h1>{title}</h1><p>{description}</p></div></div>{actions && <div className="header-actions">{actions}</div>}</header>;
 }
 
 function ActionMenu({ label = 'More actions', children }) {
@@ -868,8 +993,10 @@ function BillSearchPage() {
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [applied, setApplied] = useState({ q: '', status: '', date: '' });
 
   const load = async ({ nextPage = 1, nextQuery = query, nextStatus = status, nextDate = date } = {}) => {
+    setApplied({ q: nextQuery, status: nextStatus, date: nextDate });
     setLoading(true);
     setError('');
     try {
@@ -903,7 +1030,7 @@ function BillSearchPage() {
   };
 
   return <section className="page-content bill-search-page">
-    <PortalHeader title="Bill search" description="Search every bill by bill ID, guest, service, reference, date, status, or amount." actions={<a className="secondary-button" href="/billing">New guest bill</a>} />
+    <PortalHeader title="Bill search" description="Search every bill by bill ID, guest, service, reference, date, status, or amount." actions={<><a className="secondary-button" href={`/bills/export/csv?${new URLSearchParams(applied)}`}>Export CSV</a><a className="secondary-button" href={`/bills/export/xlsx?${new URLSearchParams(applied)}`}>Export Excel</a><a className="secondary-button" href="/billing">New guest bill</a></>} />
     <section className="section-card">
       <form className="bill-search-bar" onSubmit={submit}>
         <label className="bill-search-query"><Search size={17}/><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Bill ID, guest, service, reference, or amount" /></label>
@@ -914,8 +1041,8 @@ function BillSearchPage() {
       </form>
       {error && <div className="alert alert-error" role="alert">{error}</div>}
       <div className="bill-search-summary"><strong>{loading ? 'Searching…' : `${total} bill${total === 1 ? '' : 's'} found`}</strong><span className="muted">Page {page} of {pages}</span></div>
-      <DataTable headers={['Bill', 'Date', 'Guest', 'Service', 'Amount', 'Status', 'Payment', 'Action']} empty="No bills match this search.">
-        {bills.map((bill) => <tr key={bill.id}><td className="mono"><a className="text-button" href={`/invoice/${bill.id}`}>{bill.id}</a></td><td>{bill.date}</td><td>{bill.customer_name}</td><td>{bill.service_summary}</td><td>{currency.format(Number(bill.amount))}</td><td><Status value={bill.status}/></td><td>{bill.payment_method}<small>{bill.reference}</small></td><td><a className="text-button success-text" href={`/invoice/${bill.id}`}>Open invoice</a></td></tr>)}
+      <DataTable headers={['Bill', 'Date', 'Guest', 'Pax', 'Service', 'Amount', 'Status', 'Payment', 'Action']} empty="No bills match this search.">
+        {bills.map((bill) => <tr key={bill.id}><td className="mono"><a className="text-button" href={`/invoice/${bill.id}`}>{bill.id}</a></td><td>{bill.date}</td><td>{bill.customer_name}</td><td className="num">{bill.guest_pax || 1}</td><td>{bill.service_summary}</td><td>{currency.format(Number(bill.amount))}</td><td><Status value={bill.status}/></td><td>{bill.payment_method}<small>{bill.reference}</small></td><td><a className="text-button success-text" href={`/invoice/${bill.id}`}>Open invoice</a></td></tr>)}
       </DataTable>
       <div className="bill-search-pagination"><button type="button" className="secondary-button" disabled={loading || page <= 1} onClick={() => load({ nextPage: page - 1, nextQuery: query, nextStatus: status, nextDate: date })}>Previous</button><span className="muted">Page {page} of {pages}</span><button type="button" className="secondary-button" disabled={loading || page >= pages} onClick={() => load({ nextPage: page + 1, nextQuery: query, nextStatus: status, nextDate: date })}>Next</button></div>
     </section>
@@ -1130,10 +1257,44 @@ function BillingPage({ data, onSubmit, navigate }) {
 }
 
 function ServicesPage({ data, onSubmit }) {
+  const [editing, setEditing] = useState(null);
   if (!data) return <div className="loading">Loading service rates…</div>;
+  const services = data.services || [];
+  const closeEditor = () => setEditing(null);
   return <section className="page-content"><PortalHeader title="Service pricing" description="Manage billing categories and unit rates; existing bills retain their recorded amounts." actions={<a className="secondary-button" href="/">Back to overview</a>}/>
     <section className="section-card"><div className="section-title"><div><span className="section-index">01</span><div><h2>Add service</h2><p>New services become available in the guest billing form. The account number is shown on M-Pesa payment instructions.</p></div></div></div><form action="/manage_services" method="post" onSubmit={onSubmit} className="portal-form"><input type="hidden" name="action" value="add"/><FormField label="Service name" name="service_name" maxLength="100" required/><FormField label="Account number" name="account_number" maxLength="50" placeholder="e.g. GUEST"/><FormField label="Price per unit (KSh)" name="price" type="number" min="0.01" step="0.01" required/><label className="service-per-guest"><input type="checkbox" name="charge_per_guest"/> Charge per guest</label><button className="primary-button"><Plus size={15}/> Add service</button></form></section>
-    <section className="section-card"><div className="section-title"><div><span className="section-index">02</span><div><h2>Active service rates</h2><p>Leave the account number blank to use the bill number on the payment instruction.</p></div></div></div><div className="service-list">{data.services.map((service)=><div className="service-row" key={service.name}><form action="/manage_services" method="post" onSubmit={onSubmit}><input type="hidden" name="action" value="update"/><input type="hidden" name="old_name" value={service.name}/><label>Service name<input name="new_name" defaultValue={service.name} maxLength="100" required aria-label={`Service name for ${service.name}`}/></label><label>Account number<input name="account_number" defaultValue={service.account_number || ''} maxLength="50" placeholder="e.g. GUEST" aria-label={`M-Pesa account number for ${service.name}`}/></label><label>Price (KSh)<input name="price" type="number" min="0" step="0.01" defaultValue={service.price} required aria-label={`Price for ${service.name}`}/></label><label className="service-per-guest"><input type="checkbox" name="charge_per_guest" defaultChecked={service.charge_per_guest}/> Per guest</label><button className="secondary-button">Save</button></form><form action="/manage_services" method="post" onSubmit={(event)=>{if(!window.confirm(`Remove ${service.name} from future billing choices?`)) event.preventDefault(); else onSubmit(event);}}><input type="hidden" name="action" value="delete"/><input type="hidden" name="service_name" value={service.name}/><button className="text-button danger-text">Delete</button></form></div>)}</div></section>
+    <section className="section-card"><div className="section-title"><div><span className="section-index">02</span><div><h2>Active service rates</h2><p>Leave the account number blank to use the bill number on the payment instruction.</p></div></div></div>
+      <DataTable headers={['Service', 'M-Pesa account', { label: 'Price', num: true }, 'Charged', 'Actions']} empty="No services are priced yet.">
+        {services.map((service) => <tr key={service.name}>
+          <td><strong>{service.name}</strong></td>
+          <td>{service.account_number ? <span className="mono">{service.account_number}</span> : <span className="muted">Bill number</span>}</td>
+          <td className="num">{currency.format(Number(service.price))}</td>
+          <td>{service.charge_per_guest ? 'Per guest' : 'Flat rate'}</td>
+          <td><button type="button" className="text-button row-action-trigger" onClick={() => setEditing(service)}>Edit<ChevronDown size={13}/></button></td>
+        </tr>)}
+      </DataTable>
+    </section>
+    {editing && <Modal title={`Edit ${editing.name}`} description="Changes apply to new bills only." onClose={closeEditor}>
+      <form action="/manage_services" method="post" onSubmit={(event) => { onSubmit(event); closeEditor(); }} className="form-grid">
+        <input type="hidden" name="action" value="update"/>
+        <input type="hidden" name="old_name" value={editing.name}/>
+        <FormSection title="Service details" description="Shown in guest billing and on M-Pesa instructions">
+          <FormField label="Service name" name="new_name" maxLength="100" defaultValue={editing.name} required/>
+          <FormField label="M-Pesa account number" name="account_number" maxLength="50" defaultValue={editing.account_number || ''} placeholder="e.g. GUEST"/>
+          <FormField label="Price per unit (KSh)" name="price" type="number" min="0.01" step="0.01" defaultValue={editing.price} required/>
+          <label className="service-per-guest full"><input type="checkbox" name="charge_per_guest" defaultChecked={editing.charge_per_guest}/> Charge per guest</label>
+        </FormSection>
+        <ModalActions onCancel={closeEditor} submitLabel="Save changes"/>
+      </form>
+      <div className="modal-danger">
+        <p>Removing this service only affects future bills. Bills already issued keep their recorded amount.</p>
+        <form action="/manage_services" method="post" onSubmit={(event) => { if (!window.confirm(`Remove ${editing.name} from future billing choices?`)) { event.preventDefault(); return; } onSubmit(event); closeEditor(); }}>
+          <input type="hidden" name="action" value="delete"/>
+          <input type="hidden" name="service_name" value={editing.name}/>
+          <button className="text-button danger-text">Remove service</button>
+        </form>
+      </div>
+    </Modal>}
   </section>;
 }
 
@@ -1279,11 +1440,573 @@ function TransfersPage({ data, role, user, onSubmit }) {
   </section>;
 }
 
+const ATTENDANCE_STATUSES = ['PRESENT', 'ABSENT', 'LATE', 'LEAVE'];
+const ATTENDANCE_STATUS_LABELS = { PRESENT: 'Present', ABSENT: 'Absent', LATE: 'Late', LEAVE: 'Leave' };
+const ATTENDANCE_STATUS_SHORT = { PRESENT: 'P', ABSENT: 'A', LATE: 'L', LEAVE: 'V' };
+
+function localIsoDate(value) {
+  return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-${String(value.getDate()).padStart(2, '0')}`;
+}
+
+function currentMonthValue() {
+  return localIsoDate(new Date()).slice(0, 7);
+}
+
+function shiftMonth(monthValue, delta) {
+  const [year, month] = monthValue.split('-').map(Number);
+  const shifted = new Date(year, month - 1 + delta, 1);
+  return `${shifted.getFullYear()}-${String(shifted.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function attendanceRowsFrom(data) {
+  const rows = {};
+  for (const staff of data?.staff || []) {
+    const saved = staff.attendance;
+    const status = saved?.status || 'PRESENT';
+    rows[staff.id] = {
+      status,
+      hours: saved?.hours_worked ?? (['ABSENT', 'LEAVE'].includes(status) ? 0 : 8),
+      offDay: Boolean(saved?.is_off_day_work),
+      holiday: Boolean(saved?.is_holiday_work),
+      notes: saved?.notes || ''
+    };
+  }
+  return rows;
+}
+
+function AttendanceCellEditor({ cell, onClose, onSave }) {
+  const record = cell.record;
+  const [status, setStatus] = useState(record?.status || 'PRESENT');
+  const [hours, setHours] = useState(record?.hours_worked ?? 8);
+  const [offDay, setOffDay] = useState(Boolean(record?.is_off_day_work));
+  const [holiday, setHoliday] = useState(Boolean(record?.is_holiday_work));
+  const [notes, setNotes] = useState(record?.notes || '');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  const chooseStatus = (nextStatus) => {
+    setStatus(nextStatus);
+    if (nextStatus === 'ABSENT' || nextStatus === 'LEAVE') setHours(0);
+    else if (!Number(hours)) setHours(8);
+  };
+  const submit = async (event) => {
+    event.preventDefault();
+    setSaving(true);
+    setError('');
+    try {
+      await onSave({
+        date: cell.date,
+        staff_id: cell.staff.id,
+        status,
+        hours_worked: Number(hours),
+        is_off_day_work: offDay,
+        is_holiday_work: holiday,
+        notes
+      });
+    } catch (saveError) {
+      setError(saveError.message);
+      setSaving(false);
+    }
+  };
+  const clear = async () => {
+    if (!window.confirm(`Clear the attendance record for ${cell.staff.name} on ${cell.date}?`)) return;
+    setSaving(true);
+    setError('');
+    try {
+      await onSave({ date: cell.date, staff_id: cell.staff.id, action: 'delete' });
+    } catch (clearError) {
+      setError(clearError.message);
+      setSaving(false);
+    }
+  };
+  const prettyDate = new Date(`${cell.date}T00:00:00`).toLocaleDateString('en-GB', {
+    weekday: 'long', day: 'numeric', month: 'long', year: 'numeric'
+  });
+
+  return (
+    <Modal
+      title={`${cell.staff.name} · ${prettyDate}`}
+      description={`${cell.staff.id} · ${cell.staff.department}`}
+      onClose={onClose}
+    >
+      <form onSubmit={submit} className="attendance-cell-form">
+        <div className="attendance-cell-statuses" role="group" aria-label="Attendance status">
+          {ATTENDANCE_STATUSES.map((option) => (
+            <button
+              key={option}
+              type="button"
+              className={`attendance-cell-option ${status === option ? 'attendance-cell-option-active' : ''}`}
+              onClick={() => chooseStatus(option)}
+            >
+              {ATTENDANCE_STATUS_LABELS[option]}
+            </button>
+          ))}
+        </div>
+        <div className="form-grid attendance-cell-fields">
+          <label>Hours worked
+            <input type="number" min="0" max="24" step="0.25" value={hours} onChange={(event) => setHours(event.target.value)} required />
+          </label>
+          <label className="attendance-cell-check">
+            <input type="checkbox" checked={offDay} onChange={(event) => setOffDay(event.target.checked)} />
+            Off-day work
+          </label>
+          <label className="attendance-cell-check">
+            <input type="checkbox" checked={holiday} onChange={(event) => setHoliday(event.target.checked)} />
+            Holiday work
+          </label>
+          <label className="full">Notes
+            <input type="text" value={notes} onChange={(event) => setNotes(event.target.value)} placeholder="Optional note" />
+          </label>
+        </div>
+        {error && <div className="attendance-feedback attendance-feedback-error" role="alert">{error}</div>}
+        <div className="modal-actions full attendance-cell-actions">
+          {record && <button type="button" className="text-button danger-text" onClick={clear} disabled={saving}>Clear record</button>}
+          <span className="attendance-cell-actions-spacer" />
+          <button type="button" className="secondary-button" onClick={onClose} disabled={saving}>Cancel</button>
+          <button type="submit" className="primary-button" disabled={saving}>{saving ? 'Saving…' : 'Save attendance'}</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
 function AttendancePage({ data, navigate, onSubmit }) {
+  const [rows, setRows] = useState(() => attendanceRowsFrom(data));
+  const [search, setSearch] = useState('');
+  const [department, setDepartment] = useState('ALL');
+  const [updateExisting, setUpdateExisting] = useState(true);
+  const [mode, setMode] = useState(() => (
+    new URLSearchParams(window.location.search).get('view') === 'day' ? 'day' : 'month'
+  ));
+  const [month, setMonth] = useState(() => {
+    const queryMonth = new URLSearchParams(window.location.search).get('month');
+    if (queryMonth && /^\d{4}-\d{2}$/.test(queryMonth)) return queryMonth;
+    return (data?.date || currentMonthValue()).slice(0, 7);
+  });
+  const [monthData, setMonthData] = useState(null);
+  const [monthLoading, setMonthLoading] = useState(false);
+  const [matrixError, setMatrixError] = useState('');
+  const [matrixNotice, setMatrixNotice] = useState('');
+  const [editingCell, setEditingCell] = useState(null);
+  const todayIso = localIsoDate(new Date());
+  const todayMonth = todayIso.slice(0, 7);
+
+  useEffect(() => {
+    setRows(attendanceRowsFrom(data));
+    setSearch('');
+    setDepartment('ALL');
+    setUpdateExisting(data?.date === data?.end_date);
+  }, [data?.date, data?.end_date, data?.staff]);
+
+  useEffect(() => {
+    if (data?.date) setMonth(data.date.slice(0, 7));
+  }, [data?.date]);
+
+  useEffect(() => {
+    setSearch('');
+    setDepartment('ALL');
+  }, [mode]);
+
+  useEffect(() => {
+    if (mode !== 'month') return undefined;
+    let cancelled = false;
+    setMonthData(null);
+    setMonthLoading(true);
+    setMatrixError('');
+    const [year, monthNumber] = month.split('-').map(Number);
+    const start = localIsoDate(new Date(year, monthNumber - 1, 1));
+    const end = localIsoDate(new Date(year, monthNumber, 0));
+    getJson(`/api/portal/attendance?date=${start}&end_date=${end}`)
+      .then((result) => { if (!cancelled) setMonthData(result); })
+      .catch((loadError) => { if (!cancelled) setMatrixError(loadError.message); })
+      .finally(() => { if (!cancelled) setMonthLoading(false); });
+    return () => { cancelled = true; };
+  }, [mode, month]);
+
+  useEffect(() => {
+    if (!matrixNotice) return undefined;
+    const timeout = window.setTimeout(() => setMatrixNotice(''), 5000);
+    return () => window.clearTimeout(timeout);
+  }, [matrixNotice]);
+
   if (!data) return <div className="loading">Loading attendance register…</div>;
-  return <section className="page-content"><PortalHeader title="Daily staff attendance" description="Record attendance once per date" actions={<><button className="secondary-button" onClick={()=>navigate('/hr/staff/add')}><Plus size={15}/> Add staff</button><button className="secondary-button" onClick={()=>navigate('/hr/report')}>Payroll report</button></>}/>
-    <section className="section-card"><form method="get" action="/hr/attendance" className="portal-form"><label>From date<input type="date" name="date" max={data.max_date} defaultValue={data.date}/></label><label>Through date<input type="date" name="end_date" min={data.date} max={data.max_date} defaultValue={data.end_date||data.date}/></label><button className="secondary-button">Load dates</button></form><div className="section-title"><div><span className="section-index">01</span><div><h2>Staff register · {data.date}{data.end_date!==data.date?` through ${data.end_date}`:''}</h2><p>{plural(data.staff.length, 'employee')}</p></div></div>{data.attendance_marked&&<Status value="SAVED"/>}</div><form method="post" action="/hr/attendance" onSubmit={onSubmit}><input type="hidden" name="date" value={data.date}/><input type="hidden" name="end_date" value={data.end_date||data.date}/><DataTable headers={['Staff','Department','Status','Hours','Off day','Holiday','Notes']}>{data.staff.map((staff)=><tr key={staff.id}><td><button type="button" className="text-button" onClick={()=>navigate(`/hr/staff/${staff.id}`)}>{staff.name}</button><small>{staff.id}</small></td><td>{staff.department}</td><td><select name={`status_${staff.id}`} defaultValue={staff.attendance?.status||'PRESENT'} disabled={data.attendance_marked}><option>PRESENT</option><option>ABSENT</option><option>LATE</option><option>LEAVE</option></select></td><td><input className="small-input" type="number" name={`hours_${staff.id}`} min="0" max="24" step="0.25" defaultValue={staff.attendance?.hours_worked??8} disabled={data.attendance_marked}/></td><td><input type="checkbox" name={`off_day_${staff.id}`} defaultChecked={staff.attendance?.is_off_day_work} disabled={data.attendance_marked}/></td><td><input type="checkbox" name={`holiday_${staff.id}`} defaultChecked={staff.attendance?.is_holiday_work} disabled={data.attendance_marked}/></td><td><input className="notes-input" name={`notes_${staff.id}`} defaultValue={staff.attendance?.notes} disabled={data.attendance_marked}/></td></tr>)}</DataTable><div className="section-title"><span className="muted">{data.attendance_marked?'At least one date in this range is already saved.':'Selected statuses and hours will be used for each date in the range.'}</span><button className="primary-button" disabled={!data.staff.length||data.attendance_marked}>Save attendance</button></div></form></section>
-  </section>;
+
+  const refreshMonth = async () => {
+    const [year, monthNumber] = month.split('-').map(Number);
+    const start = localIsoDate(new Date(year, monthNumber - 1, 1));
+    const end = localIsoDate(new Date(year, monthNumber, 0));
+    setMonthLoading(true);
+    try {
+      const result = await getJson(`/api/portal/attendance?date=${start}&end_date=${end}`);
+      setMonthData(result);
+    } catch (loadError) {
+      setMatrixError(loadError.message);
+    } finally {
+      setMonthLoading(false);
+    }
+  };
+
+  const saveCell = async (payload) => {
+    const response = await fetch('/api/hr/attendance/mark', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error || 'Unable to save attendance.');
+    setEditingCell(null);
+    setMatrixError('');
+    setMatrixNotice(result.message || 'Attendance saved.');
+    await refreshMonth();
+  };
+
+  const staffList = data.staff || [];
+  const endDate = data.end_date || data.date;
+  const isRange = data.date !== endDate;
+  const dates = data.dates || [{ date: data.date, marked: false, count: 0, complete: false }];
+  const markedDates = dates.filter((day) => day.marked);
+  const unmarkedCount = dates.filter((day) => !day.marked).length;
+  const selectedDateMarked = Boolean(
+    dates.find((day) => day.date === data.date)?.marked
+    || staffList.some((staff) => staff.attendance)
+  );
+  const departments = [...new Set(
+    staffList.map((staff) => staff.department).filter(Boolean)
+  )].sort();
+  const searchTerm = search.trim().toLowerCase();
+  const matchesFilter = (staff) => (
+    (department === 'ALL' || staff.department === department)
+    && (!searchTerm || `${staff.id} ${staff.name} ${staff.department}`.toLowerCase().includes(searchTerm))
+  );
+  const visibleIds = new Set(staffList.filter(matchesFilter).map((staff) => staff.id));
+  const counts = { PRESENT: 0, ABSENT: 0, LATE: 0, LEAVE: 0 };
+  let totalHours = 0;
+  for (const staff of staffList) {
+    const row = rows[staff.id];
+    if (!row) continue;
+    if (counts[row.status] !== undefined) counts[row.status] += 1;
+    totalHours += Number(row.hours) || 0;
+  }
+  const updateRow = (staffId, patch) => setRows((current) => ({
+    ...current,
+    [staffId]: { ...current[staffId], ...patch }
+  }));
+  const changeStatus = (staffId, status) => {
+    setRows((current) => {
+      const row = current[staffId] || {};
+      let hours = row.hours;
+      if (status === 'ABSENT' || status === 'LEAVE') hours = 0;
+      else if (!Number(hours)) hours = 8;
+      return { ...current, [staffId]: { ...row, status, hours } };
+    });
+  };
+  const markAll = (status) => {
+    setRows((current) => Object.fromEntries(
+      Object.entries(current).map(([id, row]) => {
+        const paidHours = status === 'PRESENT' || status === 'LATE';
+        return [id, {
+          ...row,
+          status,
+          hours: paidHours ? (Number(row.hours) > 0 ? row.hours : 8) : 0
+        }];
+      })
+    ));
+  };
+  const resetChanges = () => {
+    setRows(attendanceRowsFrom(data));
+    setSearch('');
+    setDepartment('ALL');
+    setUpdateExisting(!isRange);
+  };
+  const rangeFullyMarked = isRange && unmarkedCount === 0 && !updateExisting;
+  const canSave = staffList.length > 0 && !rangeFullyMarked;
+  const saveLabel = isRange
+    ? (updateExisting && markedDates.length ? 'Update attendance' : 'Save attendance')
+    : (selectedDateMarked ? 'Save changes' : 'Save attendance');
+
+  const [yearNumber, monthNumber] = month.split('-').map(Number);
+  const monthStart = new Date(yearNumber, monthNumber - 1, 1);
+  const monthEnd = new Date(yearNumber, monthNumber, 0);
+  const monthLabel = monthStart.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
+  const monthCalendar = Array.from({ length: monthEnd.getDate() }, (_, index) => {
+    const date = localIsoDate(new Date(yearNumber, monthNumber - 1, index + 1));
+    const value = new Date(`${date}T00:00:00`);
+    return {
+      date,
+      day: index + 1,
+      weekday: value.toLocaleDateString('en-GB', { weekday: 'narrow' }),
+      weekend: [0, 6].includes(value.getDay()),
+      today: date === todayIso
+    };
+  });
+  const monthStaff = monthData?.staff || [];
+  const visibleMonthStaff = monthStaff.filter(matchesFilter);
+  const monthDepartments = [...new Set(
+    monthStaff.map((staff) => staff.department).filter(Boolean)
+  )].sort();
+  const monthEntries = {};
+  for (const entry of monthData?.entries || []) {
+    monthEntries[`${entry.date}|${entry.staff_id}`] = entry;
+  }
+
+  return (
+    <section className="page-content attendance-page">
+      <PortalHeader
+        title="Staff attendance register"
+        description="Monthly register with one-click cell editing, daily marking, and payroll-ready totals"
+        actions={<><button className="secondary-button" onClick={() => navigate('/hr/staff/add')}><Plus size={15} /> Add staff</button><button className="secondary-button" onClick={() => navigate('/hr/report')}>Payroll report</button></>}
+      />
+      <section className="section-card">
+        <div className="attendance-view-tabs" role="tablist" aria-label="Attendance view">
+          <button type="button" role="tab" aria-selected={mode === 'month'} className={`attendance-view-tab ${mode === 'month' ? 'attendance-view-tab-active' : ''}`} onClick={() => setMode('month')}>Month register</button>
+          <button type="button" role="tab" aria-selected={mode === 'day'} className={`attendance-view-tab ${mode === 'day' ? 'attendance-view-tab-active' : ''}`} onClick={() => setMode('day')}>Day register</button>
+          <span className="attendance-view-hint">{mode === 'month' ? 'Click a staff cell to mark, edit, or clear attendance' : 'Mark or correct one date or a short date range'}</span>
+        </div>
+        {mode === 'month' ? (
+          <div className="attendance-month-view">
+            <div className="attendance-month-bar">
+              <div className="attendance-month-nav">
+                <button type="button" className="secondary-button" onClick={() => setMonth(shiftMonth(month, -1))} aria-label="Previous month">Previous</button>
+                <input type="month" value={month} max={todayMonth} onChange={(event) => setMonth(event.target.value || todayMonth)} aria-label="Select month" />
+                <button type="button" className="secondary-button" onClick={() => setMonth(shiftMonth(month, 1))} disabled={month >= todayMonth} aria-label="Next month">Next</button>
+                <button type="button" className="secondary-button" onClick={() => setMonth(todayMonth)} disabled={month === todayMonth}>This month</button>
+              </div>
+              <div className="attendance-month-summary">
+                <strong>{monthLabel}</strong>
+                <span className="muted">{plural(monthStaff.length, 'employee')}</span>
+              </div>
+            </div>
+            <div className="attendance-toolbar attendance-month-toolbar">
+              <label className="attendance-search">
+                <Search size={15} />
+                <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search staff name, ID, or department" aria-label="Search staff" />
+              </label>
+              <label className="attendance-department">
+                <span>Department</span>
+                <select value={department} onChange={(event) => setDepartment(event.target.value)} aria-label="Filter by department">
+                  <option value="ALL">All departments</option>
+                  {monthDepartments.map((name) => <option key={name} value={name}>{name}</option>)}
+                </select>
+              </label>
+            </div>
+            {matrixNotice && <div className="attendance-feedback attendance-feedback-success" role="status">{matrixNotice}<button type="button" onClick={() => setMatrixNotice('')} aria-label="Dismiss"><X size={15} /></button></div>}
+            {matrixError && <div className="attendance-feedback attendance-feedback-error" role="alert">{matrixError}<button type="button" onClick={() => setMatrixError('')} aria-label="Dismiss"><X size={15} /></button></div>}
+            <div className="attendance-legend" aria-label="Attendance key">
+              {ATTENDANCE_STATUSES.map((status) => (
+                <span key={status}><i className={`attendance-legend-dot attendance-cell-${status.toLowerCase()}`} />{ATTENDANCE_STATUS_LABELS[status]}</span>
+              ))}
+              <span className="muted">Weekends shaded · flag means off-day or holiday work</span>
+            </div>
+            {monthLoading && !monthData ? (
+              <div className="loading">Loading month register…</div>
+            ) : monthData ? (
+              <div className="attendance-matrix-wrap">
+                <table className="attendance-matrix">
+                  <thead>
+                    <tr>
+                      <th className="attendance-matrix-staff-col">Staff</th>
+                      {monthCalendar.map((day) => (
+                        <th key={day.date} className={`${day.weekend ? 'attendance-weekend' : ''} ${day.today ? 'attendance-today' : ''}`} title={day.date}>
+                          <span>{day.day}</span>
+                          <small>{day.weekday}</small>
+                        </th>
+                      ))}
+                      <th className="attendance-matrix-total-col">Totals</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visibleMonthStaff.map((staff) => {
+                      let workedDays = 0;
+                      let staffHours = 0;
+                      for (const day of monthCalendar) {
+                        const entry = monthEntries[`${day.date}|${staff.id}`];
+                        if (entry && entry.status !== 'ABSENT') {
+                          workedDays += 1;
+                          staffHours += Number(entry.hours_worked) || 0;
+                        }
+                      }
+                      return (
+                        <tr key={staff.id}>
+                          <th scope="row" className="attendance-matrix-staff-col">
+                            <button type="button" className="text-button" onClick={() => navigate(`/hr/staff/${staff.id}`)}>{staff.name}</button>
+                            <small>{staff.id} · {staff.department}</small>
+                          </th>
+                          {monthCalendar.map((day) => {
+                            const entry = monthEntries[`${day.date}|${staff.id}`];
+                            const cellClasses = ['attendance-cell'];
+                            if (entry) cellClasses.push(`attendance-cell-${String(entry.status).toLowerCase()}`);
+                            if (!entry && day.weekend) cellClasses.push('attendance-cell-weekend');
+                            if (day.today) cellClasses.push('attendance-cell-today');
+                            const hoursValue = entry ? Number(entry.hours_worked) : 0;
+                            return (
+                              <td key={day.date} className={day.weekend ? 'attendance-weekend-cell' : undefined}>
+                                <button
+                                  type="button"
+                                  className={cellClasses.join(' ')}
+                                  onClick={() => setEditingCell({ date: day.date, staff, record: entry })}
+                                  title={entry
+                                    ? `${ATTENDANCE_STATUS_LABELS[entry.status] || entry.status} · ${hoursValue.toFixed(2)} h${entry.notes ? ` · ${entry.notes}` : ''}`
+                                    : `Mark attendance for ${staff.name} on ${day.date}`}
+                                >
+                                  {entry ? (
+                                    <><strong>{ATTENDANCE_STATUS_SHORT[entry.status] || String(entry.status).slice(0, 1)}</strong><small>{hoursValue % 1 ? hoursValue.toFixed(1) : hoursValue}h</small></>
+                                  ) : <span>·</span>}
+                                  {entry && (entry.is_off_day_work || entry.is_holiday_work) && <i className="attendance-cell-flag" aria-label="Off-day or holiday work">!</i>}
+                                </button>
+                              </td>
+                            );
+                          })}
+                          <td className="attendance-matrix-total-col">
+                            <strong>{workedDays}</strong>
+                            <small>{staffHours.toFixed(1)} h</small>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {monthStaff.length > 0 && visibleMonthStaff.length === 0 && (
+                      <tr><td className="empty-row" colSpan={monthCalendar.length + 2}>No staff match this filter.</td></tr>
+                    )}
+                    {monthStaff.length === 0 && (
+                      <tr><td className="empty-row" colSpan={monthCalendar.length + 2}>No staff records found. Add staff before marking attendance.</td></tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          <div className="attendance-day-view">
+            <form key={`${data.date}-${endDate}`} method="get" action="/hr/attendance" className="portal-form attendance-date-form">
+              <input type="hidden" name="view" value="day" />
+              <label>From date<input type="date" name="date" max={data.max_date} defaultValue={data.date} required /></label>
+              <label>Through date<input type="date" name="end_date" min={data.date} max={data.max_date} defaultValue={endDate} required /></label>
+              <button className="secondary-button">Load dates</button>
+            </form>
+            <div className="section-title">
+              <div>
+                <span className="section-index">01</span>
+                <div>
+                  <h2>Staff register · {data.date}{isRange ? ` through ${endDate}` : ''}</h2>
+                  <p>{plural(staffList.length, 'employee')} · {selectedDateMarked ? 'selected date saved' : 'selected date not marked'}{isRange ? ` · ${markedDates.length} of ${dates.length} dates marked` : ''}</p>
+                </div>
+              </div>
+              {selectedDateMarked && <Status value="SAVED" />}
+            </div>
+            {isRange && (
+              <div className="attendance-dates" aria-label="Dates in selected range">
+                {dates.map((day) => (
+                  <span key={day.date} className={`attendance-date-chip ${day.marked ? 'attendance-date-marked' : ''}`} title={`${day.count} of ${staffList.length} staff marked on ${day.date}`}>
+                    {day.date.slice(5)}{day.marked ? ' ✓' : ''}
+                  </span>
+                ))}
+              </div>
+            )}
+            {selectedDateMarked && (
+              <p className="attendance-note" role="status">Attendance for {data.date} is already saved. Edit the register below and save to correct it.</p>
+            )}
+            {isRange && markedDates.length > 0 && (
+              <p className="attendance-note">
+                {markedDates.length} of {dates.length} dates in this range are already marked. Unmarked dates are filled in; already-marked dates are skipped unless you choose to update them.
+              </p>
+            )}
+            <form method="post" action="/hr/attendance" onSubmit={onSubmit} className="attendance-form">
+              <input type="hidden" name="date" value={data.date} />
+              <input type="hidden" name="end_date" value={endDate} />
+              {!isRange && <input type="hidden" name="update_existing" value="on" />}
+              <div className="attendance-toolbar">
+                <label className="attendance-search">
+                  <Search size={15} />
+                  <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search staff name, ID, or department" aria-label="Search staff" />
+                </label>
+                <label className="attendance-department">
+                  <span>Department</span>
+                  <select value={department} onChange={(event) => setDepartment(event.target.value)} aria-label="Filter by department">
+                    <option value="ALL">All departments</option>
+                    {departments.map((name) => <option key={name} value={name}>{name}</option>)}
+                  </select>
+                </label>
+                <div className="attendance-bulk">
+                  <span>Quick mark</span>
+                  <button type="button" className="secondary-button" onClick={() => markAll('PRESENT')}><Check size={14} /> All present</button>
+                  <button type="button" className="secondary-button" onClick={() => markAll('LATE')}>All late</button>
+                  <button type="button" className="secondary-button" onClick={() => markAll('ABSENT')}>All absent</button>
+                  <button type="button" className="secondary-button" onClick={() => markAll('LEAVE')}>All leave</button>
+                </div>
+              </div>
+              <div className="attendance-summary" aria-live="polite">
+                <span className="attendance-stat attendance-stat-present"><strong>{counts.PRESENT}</strong> present</span>
+                <span className="attendance-stat attendance-stat-late"><strong>{counts.LATE}</strong> late</span>
+                <span className="attendance-stat attendance-stat-absent"><strong>{counts.ABSENT}</strong> absent</span>
+                <span className="attendance-stat attendance-stat-leave"><strong>{counts.LEAVE}</strong> on leave</span>
+                <span className="attendance-stat"><strong>{totalHours.toFixed(2)}</strong> total hours</span>
+              </div>
+              <DataTable headers={['Staff', 'Department', 'Status', 'Hours', 'Off day', 'Holiday', 'Notes']}>
+                {staffList.map((staff) => {
+                  const row = rows[staff.id] || { status: 'PRESENT', hours: 8, offDay: false, holiday: false, notes: '' };
+                  return (
+                    <tr key={staff.id} hidden={!visibleIds.has(staff.id)}>
+                      <td>
+                        <button type="button" className="text-button" onClick={() => navigate(`/hr/staff/${staff.id}`)}>{staff.name}</button>
+                        <small>{staff.id}{staff.attendance ? ' · Saved' : ''}</small>
+                      </td>
+                      <td>{staff.department}</td>
+                      <td>
+                        <select className="attendance-status" name={`status_${staff.id}`} value={row.status} onChange={(event) => changeStatus(staff.id, event.target.value)} aria-label={`Status for ${staff.name}`}>
+                          {ATTENDANCE_STATUSES.map((status) => <option key={status} value={status}>{status}</option>)}
+                        </select>
+                      </td>
+                      <td>
+                        <input className="small-input" type="number" name={`hours_${staff.id}`} min="0" max="24" step="0.25" value={row.hours} onChange={(event) => updateRow(staff.id, { hours: event.target.value })} aria-label={`Hours worked by ${staff.name}`} />
+                      </td>
+                      <td className="attendance-check-cell">
+                        <input type="checkbox" name={`off_day_${staff.id}`} checked={row.offDay} onChange={(event) => updateRow(staff.id, { offDay: event.target.checked })} aria-label={`Off day work for ${staff.name}`} />
+                      </td>
+                      <td className="attendance-check-cell">
+                        <input type="checkbox" name={`holiday_${staff.id}`} checked={row.holiday} onChange={(event) => updateRow(staff.id, { holiday: event.target.checked })} aria-label={`Holiday work for ${staff.name}`} />
+                      </td>
+                      <td>
+                        <input className="notes-input" name={`notes_${staff.id}`} value={row.notes} onChange={(event) => updateRow(staff.id, { notes: event.target.value })} aria-label={`Notes for ${staff.name}`} />
+                      </td>
+                    </tr>
+                  );
+                })}
+                {staffList.length > 0 && visibleIds.size === 0 && <tr><td className="empty-row" colSpan={7}>No staff match this filter.</td></tr>}
+              </DataTable>
+              <div className="attendance-save">
+                <div>
+                  <strong>{isRange
+                    ? `${unmarkedCount} unmarked date${unmarkedCount === 1 ? '' : 's'} in selected range`
+                    : (selectedDateMarked ? `Editing saved attendance for ${data.date}` : `New attendance for ${data.date}`)}</strong>
+                  <span className="muted">{isRange ? 'The statuses and hours above are applied to every selected date.' : 'Status, hours, and notes are saved against the selected date.'}</span>
+                  {isRange && (
+                    <label className="attendance-update-check">
+                      <input type="checkbox" name="update_existing" checked={updateExisting} onChange={(event) => setUpdateExisting(event.target.checked)} />
+                      Update dates that are already marked
+                    </label>
+                  )}
+                  {rangeFullyMarked && (
+                    <span className="attendance-warning">All dates in this range are already marked. Tick “Update dates that are already marked” to save corrections.</span>
+                  )}
+                </div>
+                <div className="attendance-save-actions">
+                  <button type="button" className="secondary-button" onClick={resetChanges}>Reset changes</button>
+                  <button type="submit" className="primary-button" disabled={!canSave}>{saveLabel}</button>
+                </div>
+              </div>
+            </form>
+          </div>
+        )}
+      </section>
+      {editingCell && (
+        <AttendanceCellEditor
+          cell={editingCell}
+          onClose={() => setEditingCell(null)}
+          onSave={saveCell}
+        />
+      )}
+    </section>
+  );
 }
 
 function AddStaffPage({ onSubmit }) {
@@ -1376,7 +2099,7 @@ function SalesAnalyticsPage({ data, role, onSubmit }) {
   const billPages = Math.max(1, Math.ceil(filteredBills.length / 20));
   const visibleBills = filteredBills.slice((billPage - 1) * 20, billPage * 20);
   return <section className="page-content">
-    <PortalHeader title="Sales and service analytics" description="Daily collections, payment methods, and paid versus pending bills" actions={<a className="secondary-button" href={`/shift_report?date=${data.date}`} target="_blank" rel="noreferrer">Print shift report</a>} />
+    <PortalHeader title="Sales and service analytics" description="Daily collections, payment methods, and paid versus pending bills"  />
     <section className="section-card">
       <form method="get" className="portal-form sales-filters">
         <FormField label="Business date" name="date" type="date" defaultValue={data.date} />
@@ -1436,7 +2159,7 @@ function ShiftReportPage({ data }) {
         <Metric icon={ClipboardList} color="blue" label="Paid bills" value={data.total_transactions} detail="Included in this report" />
       </div>
       <DataTable headers={['Bill ID', 'Date / time', 'Customer', 'Service', 'Guests', 'Amount', 'Payment method', 'Reference']}>
-        {(data.transactions || []).map((transaction) => <tr key={transaction.id}><td>{transaction.id}</td><td>{transaction.date}</td><td>{transaction.customer_name}</td><td>{transaction.category}</td><td>{transaction.pax}</td><td>{currency.format(Number(transaction.amount))}</td><td>{transaction.payment_method}</td><td>{transaction.reference}</td></tr>)}
+        {(data.transactions || []).map((transaction) => <tr key={transaction.id}><td>{transaction.id}</td><td>{transaction.date}</td><td>{transaction.customer_name}</td><td>{transaction.service_summary || transaction.category}</td><td>{transaction.pax}</td><td>{currency.format(Number(transaction.amount))}</td><td>{transaction.payment_method}</td><td>{transaction.reference}</td></tr>)}
       </DataTable>
       <div className="section-title"><strong>Total: {currency.format(Number(data.total_revenue))}</strong><a className="secondary-button" href={`/export_csv?date=${data.date}`}>Export transactions</a></div>
     </section>
@@ -1707,13 +2430,19 @@ function InventoryLoading() {
   </section>;
 }
 
-function InventoryPage({ data, role, onSubmit, view }) {
+function InventoryPage({ data, role, user, onSubmit, view }) {
   const [tab, setTab] = useState('all');
   const [catalogLayout, setCatalogLayout] = useState('table');
   const [stockView, setStockView] = useState('catalogue');
   const [section, setSection] = useState(view === 'requisitions' ? 'requests' : 'stock');
   const [modal, setModal] = useState('');
   const [locationStock, setLocationStock] = useState([]);
+  const [stockCounts, setStockCounts] = useState([]);
+  const [supplierReturns, setSupplierReturns] = useState([]);
+  const [countRows, setCountRows] = useState([0]);
+  const [countRowSeq, setCountRowSeq] = useState(1);
+  const [rejectCountId, setRejectCountId] = useState(null);
+  const [returnSupplierItemId, setReturnSupplierItemId] = useState(null);
   const [returnAssetId, setReturnAssetId] = useState('');
   const [rejectRequestId, setRejectRequestId] = useState('');
   const [editItemId, setEditItemId] = useState('');
@@ -1742,6 +2471,14 @@ function InventoryPage({ data, role, onSubmit, view }) {
       .then((payload) => setLocationStock(payload.locations || []))
       .catch(() => setLocationStock([]));
   }, [role, data]);
+  useEffect(() => {
+    getJson('/api/portal/stock-counts')
+      .then((payload) => setStockCounts(payload.stock_counts || []))
+      .catch(() => setStockCounts([]));
+    getJson('/api/portal/supplier-returns')
+      .then((payload) => setSupplierReturns(payload.supplier_returns || []))
+      .catch(() => setSupplierReturns([]));
+  }, [data]);
   const visibleItems = useMemo(() => (data?.items || []).filter((item) =>
     (tab === 'all' || (tab === 'consumable' && item.is_consumable) || (tab === 'durable' && !item.is_consumable))
     && `${item.name} ${item.category} ${item.subcategory}`.toLowerCase().includes(itemQuery.toLowerCase())
@@ -1790,6 +2527,15 @@ function InventoryPage({ data, role, onSubmit, view }) {
   const actionItem = (data.items || []).find(
     (item) => item.id === actionItemId
   );
+  const rejectCount = stockCounts.find(
+    (count) => count.id === rejectCountId
+  );
+  const returnSupplierItem = (data.items || []).find(
+    (item) => item.id === returnSupplierItemId
+  );
+  const pendingStockCountCount = stockCounts.filter(
+    (count) => count.status === 'PENDING'
+  ).length;
   const moveBalances = locationStock.map((location) => {
     const entry = (location.items || []).find((row) => row.id === moveItemId);
     return { ...location, quantity: Number(entry?.quantity || 0) };
@@ -1840,7 +2586,7 @@ function InventoryPage({ data, role, onSubmit, view }) {
       </div>
 
       {section === 'stock' && <div className="stock-view-tabs" role="tablist" aria-label="Stock views">
-        {[['catalogue', 'Catalogue', data.items.length], ['locations', 'Store locations', locationStock.length], ['reorder', 'Reorder worklist', lowStockItems.length]].map(([id, label, count]) => <button key={id} type="button" role="tab" aria-selected={stockView === id} className={stockView === id ? 'stock-view-current' : ''} onClick={() => setStockView(id)}>{label}<span>{count}</span></button>)}
+        {[['catalogue', 'Catalogue', data.items.length], ['locations', 'Store locations', locationStock.length], ['reorder', 'Reorder worklist', lowStockItems.length], ['counts', 'Stock counts', pendingStockCountCount], ['returns', 'Supplier returns', supplierReturns.length]].map(([id, label, count]) => <button key={id} type="button" role="tab" aria-selected={stockView === id} className={stockView === id ? 'stock-view-current' : ''} onClick={() => setStockView(id)}>{label}<span>{count}</span></button>)}
       </div>}
 
       {section === 'stock' && stockView === 'reorder' && <>
@@ -1858,6 +2604,20 @@ function InventoryPage({ data, role, onSubmit, view }) {
         </form> : <p className="muted">No active items are below reorder level.</p>) : <p className="muted">Administrator access is required to create reorder LPOs.</p>}
       </section>
       </>}
+
+      {section === 'stock' && stockView === 'counts' && <section className="section-card">
+        <div className="section-title"><div><span className="section-index">01</span><div><h2>Stock counts awaiting second-person approval</h2><p>Counted quantities are compared with book stock; adjustments post only after a different administrator approves</p></div></div>{role === 'admin' && <button type="button" className="secondary-button" onClick={() => { setCountRows([0]); setModal('count'); }}><Plus size={15} /> New stock count</button>}</div>
+        <div className="table-wrap"><table><thead><tr><th>Reference</th><th>Submitted</th><th>Lines and variances</th><th>Status</th><th>Actions</th></tr></thead><tbody>
+          {stockCounts.length ? stockCounts.map((count) => <tr key={count.id}><td className="mono">{count.reference}<small>{count.created_by || '—'}</small></td><td>{formatDate(count.created_at)}<small>{count.notes || ''}</small></td><td>{count.lines.map((line) => <small key={line.id}>{line.item}: {line.system_quantity} → {line.counted_quantity} {line.unit_of_measure || ''} ({line.difference > 0 ? '+' : ''}{line.difference}) · {line.reason_code}{line.note ? ` · ${line.note}` : ''}</small>)}</td><td><Status value={count.status} />{count.approved_by && <small>Approved by {count.approved_by}</small>}{count.rejection_reason && <small className="rejection-note">{count.rejection_reason}</small>}</td><td>{count.status === 'PENDING' && role === 'admin' ? <div className="row-actions">{count.created_by === user ? <span className="muted">Second administrator required</span> : <form action={`/inventory/stock-counts/${count.id}/approve`} method="post" onSubmit={onSubmit}><button className="text-button success-text"><Check size={14} /> Approve and post</button></form>}<button type="button" className="text-button danger-text" onClick={() => setRejectCountId(count.id)}>Reject</button></div> : <span className="muted">—</span>}</td></tr>) : <EmptyRow columns={5} text="No stock counts submitted yet." />}
+        </tbody></table></div>
+      </section>}
+
+      {section === 'stock' && stockView === 'returns' && <section className="section-card">
+        <div className="section-title"><div><span className="section-index">01</span><div><h2>Supplier returns</h2><p>Stock returned to suppliers with credit note references and movement history</p></div></div></div>
+        <div className="table-wrap"><table><thead><tr><th>Reference</th><th>Date</th><th>Item</th><th>Supplier</th><th>Quantity</th><th>Value</th><th>Credit note</th><th>Reason</th></tr></thead><tbody>
+          {supplierReturns.length ? supplierReturns.map((record) => <tr key={record.id}><td className="mono">{record.reference}</td><td>{formatDate(record.created_at)}</td><td>{record.item}<small>{record.created_by || '—'}</small></td><td>{record.supplier || '—'}</td><td>{record.quantity} {record.unit_of_measure || ''}</td><td>{record.total_value ? currency.format(Number(record.total_value)) : '—'}</td><td>{record.credit_note_ref || '—'}</td><td>{record.reason}</td></tr>) : <EmptyRow columns={8} text="No supplier returns recorded." />}
+        </tbody></table></div>
+      </section>}
 
       {section === 'requests' && <section className="section-card">
         <div className="section-title"><div><span className="section-index">01</span><div><h2>Consumable store requisitions</h2><p>An administrator reviews each request before stock is issued</p></div></div><button className="secondary-button" onClick={() => setModal('request')}><Plus size={16} /> New request</button></div>
@@ -1887,7 +2647,7 @@ function InventoryPage({ data, role, onSubmit, view }) {
       </section>}
 
       {section === 'stock' && stockView === 'catalogue' && <section className="section-card">
-        <div className="section-title"><div><span className="section-index">01</span><div><h2>Stock catalogue</h2><p>Use category for reporting and type for stock control</p></div></div>{role === 'admin' && <ActionMenu label="Stock actions"><a className="menu-item" href="/inventory/import">Import items</a><button type="button" className="menu-item" onClick={() => setModal('location')}>Add location</button><button type="button" className="menu-item" onClick={() => setModal('receive')}><ArrowDownToLine size={15} /> Receive stock</button><button type="button" className="menu-item" onClick={() => setModal('count')}>Physical count</button></ActionMenu>}</div>
+        <div className="section-title"><div><span className="section-index">01</span><div><h2>Stock catalogue</h2><p>Use category for reporting and type for stock control</p></div></div>{role === 'admin' && <ActionMenu label="Stock actions"><a className="menu-item" href="/inventory/import">Import items</a><button type="button" className="menu-item" onClick={() => setModal('location')}>Add location</button><button type="button" className="menu-item" onClick={() => setModal('receive')}><ArrowDownToLine size={15} /> Receive stock</button><button type="button" className="menu-item" onClick={() => { setCountRows([0]); setModal('count'); }}>New stock count</button></ActionMenu>}</div>
         <div className="stock-toolbar">
           <div className="tabs"><button className={tab === 'all' ? 'tab-current' : ''} onClick={() => setTab('all')}>All items <span>{data.items.length}</span></button><button className={tab === 'consumable' ? 'tab-current' : ''} onClick={() => setTab('consumable')}>Consumables only <span>{consumables.length}</span></button><button className={tab === 'durable' ? 'tab-current' : ''} onClick={() => setTab('durable')}>Durable assets <span>{durable.length}</span></button></div>
           <div className="stock-toolbar-right"><label className="table-search"><Search size={16} /><input value={itemQuery} onChange={(event) => setItemQuery(event.target.value)} placeholder="Search catalogue" /></label><div className="stock-layout-toggle"><button type="button" className={catalogLayout === 'table' ? 'stock-layout-current' : ''} onClick={() => setCatalogLayout('table')}><ClipboardList size={14} /> Table</button><button type="button" className={catalogLayout === 'cards' ? 'stock-layout-current' : ''} onClick={() => setCatalogLayout('cards')}><Boxes size={14} /> Compact Cards</button></div></div>
@@ -1959,6 +2719,7 @@ function InventoryPage({ data, role, onSubmit, view }) {
         <div className="stock-action-sheet">
           <p className="stock-action-intro">{actionItem.category}{actionItem.subcategory ? ` · ${actionItem.subcategory}` : ''} · {actionItem.current_stock} {actionItem.unit_of_measure} on hand</p>
           <button type="button" className="stock-action-row" onClick={() => { setActionItemId(null); openMoveStock(actionItem); }}><span><strong>Move stock</strong><small>Transfer part of the stock to another store</small></span><span className="stock-action-chevron">›</span></button>
+          {Number(actionItem.current_stock) > 0 && <button type="button" className="stock-action-row" onClick={() => { setActionItemId(null); setReturnSupplierItemId(actionItem.id); }}><span><strong>Return to supplier</strong><small>Record stock returned against a supplier credit</small></span><span className="stock-action-chevron">›</span></button>}
           <button type="button" className="stock-action-row" onClick={() => { setActionItemId(null); setEditItemId(actionItem.id); }}><span><strong>Edit item</strong><small>Change item details, prices, or location</small></span><span className="stock-action-chevron">›</span></button>
           <form action={`/inventory/${actionItem.id}/toggle`} method="post" onSubmit={onSubmit}><button type="submit" className="stock-action-row"><span><strong>{actionItem.is_active ? 'Deactivate item' : 'Activate item'}</strong><small>{actionItem.is_active ? 'Hide it from new stock movements' : 'Make it available again'}</small></span><span className="stock-action-chevron">›</span></button></form>
           <form action={`/inventory/${actionItem.id}/delete`} method="post" onSubmit={(event) => { if (!window.confirm(`Delete ${actionItem.name}? Items with stock history cannot be deleted.`)) event.preventDefault(); else onSubmit(event); }}><button type="submit" className="stock-action-row stock-action-danger"><span><strong>Delete item</strong><small>Only items with no stock or history</small></span><span className="stock-action-chevron">›</span></button></form>
@@ -2031,7 +2792,7 @@ function InventoryPage({ data, role, onSubmit, view }) {
         </div>
       </Modal>}
 
-      {modal && <Modal wide={modal === 'add'} title={{ add: 'Add store item', request: 'New consumable requisition', transfer: 'Issue a durable asset', receive: 'Receive stock', count: 'Record physical count', location: 'Add store location' }[modal]} onClose={() => setModal('')}>
+      {modal && <Modal wide={modal === 'add' || modal === 'count'} title={{ add: 'Add store item', request: 'New consumable requisition', transfer: 'Issue a durable asset', receive: 'Receive stock', count: 'New stock count', location: 'Add store location' }[modal]} onClose={() => setModal('')}>
         {modal === 'add' && <form action="/inventory/add" method="post" onSubmit={(event) => { onSubmit(event); setModal(''); }} className="form-grid">
           <FormSection title="Item details" description="Name, category, and the unit used to issue stock">
             <label className="full">Item name<input name="name" maxLength="120" required /></label>
@@ -2093,15 +2854,44 @@ function InventoryPage({ data, role, onSubmit, view }) {
           </FormSection>
           <ModalActions onCancel={() => setModal('')} submitLabel="Save receipt" />
         </form>}
-        {modal === 'count' && <form action="/inventory/adjust" method="post" onSubmit={(event) => { onSubmit(event); setModal(''); }} className="form-grid">
-          <FormSection title="Physical count" description="Record the counted stock and why it differs from the book balance">
-            <label className="full">Item<select name="item_id" required><option value="">Select item</option>{data.items.map((item) => <option key={item.id} value={item.id}>{item.name} (book: {item.current_stock})</option>)}</select></label>
-            <label>Physical quantity counted<input name="counted_stock" type="number" min="0" step="0.001" required /></label>
-            <label>Reason code<select name="reason_code" defaultValue="COUNT_CORRECTION"><option value="COUNT_CORRECTION">Count correction</option><option value="DAMAGE">Damage</option><option value="THEFT">Theft or loss</option><option value="EXPIRY">Expiry</option><option value="OTHER">Other</option></select></label>
-            <label className="full">Reason or count reference<input name="reason" maxLength="500" required /></label>
+        {modal === 'count' && <form action="/inventory/stock-counts" method="post" onSubmit={(event) => { onSubmit(event); setModal(''); }} className="form-grid">
+          <FormSection title="Counted items" description="Enter the physical quantity counted. Book quantities are captured at submission and a second administrator must approve before adjustment.">
+            <div className="full count-lines">
+              {countRows.map((rowKey) => <div key={rowKey} className="count-line-grid">
+                <label>Item<select name="item_id[]" required defaultValue=""><option value="">Select item</option>{data.items.map((item) => <option key={item.id} value={item.id}>{item.name} (book: {item.current_stock} {item.unit_of_measure})</option>)}</select></label>
+                <label>Physical quantity<input name="counted_quantity[]" type="number" min="0" step="0.001" required /></label>
+                <label>Reason<select name="reason_code[]" defaultValue="COUNT_CORRECTION"><option value="COUNT_CORRECTION">Count correction</option><option value="DAMAGE">Damage</option><option value="THEFT">Theft or loss</option><option value="EXPIRY">Expiry</option><option value="OTHER">Other</option></select></label>
+                <label>Line note<input name="line_note[]" maxLength={500} placeholder="Optional count note" /></label>
+                {countRows.length > 1 && <button type="button" className="text-button danger-text" onClick={() => setCountRows((rows) => rows.filter((key) => key !== rowKey))}>Remove line</button>}
+              </div>)}
+            </div>
+            <div className="full"><button type="button" className="secondary-button" onClick={() => { setCountRows((rows) => [...rows, countRowSeq]); setCountRowSeq((seq) => seq + 1); }}><Plus size={14} /> Add item line</button></div>
+            <label className="full">Count notes / reference<input name="notes" maxLength={500} placeholder="e.g. Month-end count sheet MC-12" /></label>
           </FormSection>
-          <ModalActions onCancel={() => setModal('')} submitLabel="Post adjustment" />
+          <ModalActions onCancel={() => setModal('')} submitLabel="Submit for approval" />
         </form>}
+      </Modal>}
+
+      {returnSupplierItem && <Modal title={`Return ${returnSupplierItem.name} to supplier`} description={`On hand: ${returnSupplierItem.current_stock} ${returnSupplierItem.unit_of_measure}`} onClose={() => setReturnSupplierItemId(null)}>
+        <form action="/inventory/supplier-returns" method="post" onSubmit={(event) => { onSubmit(event); setReturnSupplierItemId(null); }} className="form-grid">
+          <input type="hidden" name="item_id" value={returnSupplierItem.id} />
+          <FormSection title="Supplier return" description="Stock leaves the store immediately and is recorded in the stock ledger.">
+            <label>Quantity ({returnSupplierItem.unit_of_measure})<input name="quantity" type="number" min="0.001" max={returnSupplierItem.current_stock} step="0.001" required /></label>
+            <label>Supplier<select name="supplier_id" defaultValue={returnSupplierItem.preferred_supplier_id || ''}><option value="">Unassigned supplier</option>{(data.suppliers || []).map((supplier) => <option key={supplier.id} value={supplier.id}>{supplier.name}</option>)}</select></label>
+            <label className="full">Credit note / return reference<input name="credit_note_ref" maxLength={100} placeholder="Supplier credit note or return note number" /></label>
+            <label className="full">Reason<input name="reason" maxLength={500} required placeholder="Why is the stock being returned?" /></label>
+          </FormSection>
+          <ModalActions onCancel={() => setReturnSupplierItemId(null)} submitLabel="Record supplier return" />
+        </form>
+      </Modal>}
+
+      {rejectCount && <Modal title={`Reject stock count ${rejectCount.reference}`} onClose={() => setRejectCountId(null)}>
+        <form action={`/inventory/stock-counts/${rejectCount.id}/reject`} method="post" onSubmit={(event) => { onSubmit(event); setRejectCountId(null); }} className="form-grid">
+          <FormSection title="Reject count" description="No stock will be posted. The count can be resubmitted with corrected quantities.">
+            <label className="full">Reason<input name="reason" maxLength={500} required placeholder="State why this count is being rejected" /></label>
+          </FormSection>
+          <ModalActions onCancel={() => setRejectCountId(null)} submitLabel="Reject stock count" destructive />
+        </form>
       </Modal>}
     </section>
   );
@@ -2118,7 +2908,7 @@ function ModalActions({ onCancel, submitLabel = 'Save and continue', destructive
 function Status({ value }) {
   const normal = (value || '').toUpperCase();
   const settled = ['PAID', 'SETTLED', 'SAVED', 'COMPLETED', 'CONFIRMED', 'RESOLVED', 'RESOLVED & PAID', 'FULLY RETURNED', 'ISSUED', 'IN', 'RETURNED_GOOD', 'APPROVED', 'IN_USE', 'IN_STORE', 'RECEIVED', 'MATCHED', 'FULLY_RETURNED'].includes(normal);
-  const wrong = ['DAMAGED_LOST', 'REJECTED', 'DISPOSED', 'LOST', 'VARIANCE', 'VOID', 'OVERDUE', 'MISSING'].includes(normal);
+  const wrong = ['DAMAGED_LOST', 'REJECTED', 'DISPOSED', 'LOST', 'VARIANCE', 'VOID', 'OVERDUE', 'MISSING', 'AMOUNT_MISMATCH'].includes(normal);
   const inProgress = ['ACTIVE', 'OUT'].includes(normal);
   const color = settled ? 'green' : wrong ? 'red' : inProgress ? 'blue' : 'amber';
   const labels = {
