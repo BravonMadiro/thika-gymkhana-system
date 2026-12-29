@@ -1,7 +1,8 @@
 import io
 import os
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from unittest.mock import patch
 
 from openpyxl import load_workbook
 
@@ -28,6 +29,14 @@ class AttendanceExportTests(unittest.TestCase):
                     ),
                     role='admin'
                 ),
+                app_module.User(
+                    username='cashier',
+                    name='Test Cashier',
+                    password_hash=app_module.generate_password_hash(
+                        'cashier-pass-123'
+                    ),
+                    role='cashier'
+                ),
                 app_module.Staff(
                     id='STF001',
                     name='Amina Test',
@@ -48,6 +57,77 @@ class AttendanceExportTests(unittest.TestCase):
         first_this_month = date.today().replace(day=1)
         end = first_this_month - timedelta(days=1)
         return end.replace(day=1), end
+
+    def test_admin_can_mark_only_through_current_month_end(self):
+        actual_today = date.today()
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(actual_today.year, actual_today.month, 10)
+
+        month_start = actual_today.replace(day=1)
+        month_end = app_module.attendance_current_month_end(actual_today)
+        future_day = actual_today.replace(day=11).isoformat()
+        next_month = (month_end + timedelta(days=1)).isoformat()
+        with patch.object(app_module, 'datetime', FixedDateTime):
+            register = self.client.get('/api/portal/attendance', query_string={
+                'date': month_start.isoformat(),
+                'end_date': month_end.isoformat()
+            })
+            self.assertEqual(register.status_code, 200)
+            self.assertEqual(register.get_json()['max_date'], month_end.isoformat())
+
+            next_month_register = self.client.get(
+                '/api/portal/attendance',
+                query_string={
+                    'date': next_month,
+                    'end_date': next_month
+                }
+            )
+            self.assertEqual(next_month_register.status_code, 400)
+
+            marked = self.client.post('/api/hr/attendance/mark', json={
+                'date': future_day,
+                'staff_id': 'STF001',
+                'status': 'PRESENT',
+                'hours_worked': 8
+            })
+            self.assertEqual(marked.status_code, 200)
+
+            form_marked = self.client.post('/hr/attendance', data={
+                'date': actual_today.replace(day=12).isoformat(),
+                'end_date': actual_today.replace(day=12).isoformat(),
+                'status_STF001': 'PRESENT',
+                'hours_STF001': '8'
+            })
+            self.assertEqual(form_marked.status_code, 302)
+
+            next_month_attempt = self.client.post(
+                '/api/hr/attendance/mark',
+                json={
+                    'date': next_month,
+                    'staff_id': 'STF001',
+                    'status': 'PRESENT',
+                    'hours_worked': 8
+                }
+            )
+            self.assertEqual(next_month_attempt.status_code, 400)
+
+            cashier_client = self.app.test_client()
+            with cashier_client.session_transaction() as session:
+                session['user'] = 'cashier'
+                session['role'] = 'cashier'
+            cashier_attempt = cashier_client.post(
+                '/api/hr/attendance/mark',
+                json={
+                    'date': future_day,
+                    'staff_id': 'STF001',
+                    'status': 'PRESENT',
+                    'hours_worked': 8
+                }
+            )
+            self.assertEqual(cashier_attempt.status_code, 400)
 
     def test_holiday_marks_add_automatic_note_through_api_and_day_form(self):
         day = date.today() - timedelta(days=1)

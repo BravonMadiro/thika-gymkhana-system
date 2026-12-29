@@ -6,6 +6,7 @@ from flask import (
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import inspect, or_, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+import calendar
 import csv
 import hashlib
 import hmac
@@ -6311,7 +6312,7 @@ def api_portal(section):
     if section == 'attendance':
         selected_date = request.args.get('date', datetime.now().strftime('%Y-%m-%d'))
         selected_end_date = request.args.get('end_date', selected_date)
-        max_date = datetime.now().strftime('%Y-%m-%d')
+        max_date = attendance_current_month_end().isoformat()
         if not is_valid_iso_date(selected_date) or not is_valid_iso_date(selected_end_date):
             return {'error': 'Dates must use YYYY-MM-DD format.'}, 400
         start_day = datetime.strptime(selected_date, '%Y-%m-%d').date()
@@ -6322,7 +6323,11 @@ def api_portal(section):
             or (end_day - start_day).days >= 31
         ):
             return {'error': 'Attendance date range is invalid.'}, 400
-        return attendance_register_data(selected_date, selected_end_date)
+        return attendance_register_data(
+            selected_date,
+            selected_end_date,
+            attendance_recording_max_date(session.get('role'))
+        )
 
     if section == 'hr-report':
         start_date = request.args.get('start_date', '')
@@ -10670,6 +10675,18 @@ ATTENDANCE_STATUSES = ('PRESENT', 'ABSENT', 'LATE', 'LEAVE')
 PUBLIC_HOLIDAY_NOTE = 'Public holiday'
 
 
+def attendance_current_month_end(today=None):
+    today = today or datetime.now().date()
+    return today.replace(day=calendar.monthrange(today.year, today.month)[1])
+
+
+def attendance_recording_max_date(role, today=None):
+    today = today or datetime.now().date()
+    if role == 'admin':
+        return attendance_current_month_end(today).isoformat()
+    return today.isoformat()
+
+
 def normalize_attendance_notes(notes, is_holiday_work=False):
     """Keep manual notes and automatically tag days marked as holidays."""
     parts = [
@@ -10686,9 +10703,11 @@ def normalize_attendance_notes(notes, is_holiday_work=False):
     return '; '.join(parts)
 
 
-def attendance_register_data(selected_date, selected_end_date):
+def attendance_register_data(selected_date, selected_end_date, max_date=None):
     """Attendance register for the selected date or inclusive date range."""
-    max_date = datetime.now().strftime('%Y-%m-%d')
+    max_date = max_date or attendance_recording_max_date(
+        session.get('role')
+    )
     start_day = datetime.strptime(selected_date, '%Y-%m-%d').date()
     end_day = datetime.strptime(selected_end_date, '%Y-%m-%d').date()
     attendance_dates = [
@@ -10767,11 +10786,12 @@ def daily_attendance():
     ):
         return render_template('react_app.html')
 
-    max_date = datetime.now().strftime('%Y-%m-%d')
+    today_iso = datetime.now().strftime('%Y-%m-%d')
+    max_date = attendance_recording_max_date(session.get('role'))
     selected_date = (
         request.form.get('date') if request.method == 'POST'
-        else request.args.get('date', max_date)
-    ) or max_date
+        else request.args.get('date', today_iso)
+    ) or today_iso
     selected_end_date = (
         request.form.get('end_date') if request.method == 'POST'
         else request.args.get('end_date', selected_date)
@@ -10781,13 +10801,19 @@ def daily_attendance():
         end_date = selected_end_date
         if not is_valid_iso_date(selected_date):
             flash("Enter a valid attendance date in YYYY-MM-DD format.", "error")
-            return redirect(url_for('daily_attendance', date=max_date))
+            return redirect(url_for('daily_attendance', date=today_iso))
         if not is_valid_iso_date(end_date):
             flash("Enter a valid end date in YYYY-MM-DD format.", "error")
             return redirect(url_for('daily_attendance', date=selected_date))
         if selected_date > max_date or end_date > max_date:
-            flash("Attendance cannot be recorded for a future date.", "error")
-            return redirect(url_for('daily_attendance', date=max_date))
+            message = (
+                "Administrators can only record attendance through the end "
+                "of the current month."
+                if session.get('role') == 'admin'
+                else "Attendance cannot be recorded for a future date."
+            )
+            flash(message, "error")
+            return redirect(url_for('daily_attendance', date=today_iso))
         start_day = datetime.strptime(selected_date, '%Y-%m-%d').date()
         end_day = datetime.strptime(end_date, '%Y-%m-%d').date()
         if end_day < start_day:
@@ -10938,7 +10964,9 @@ def daily_attendance():
     if (end_day - start_day).days >= 31:
         return "Attendance can be viewed for a maximum of 31 days at a time.", 400
 
-    register = attendance_register_data(selected_date, selected_end_date)
+    register = attendance_register_data(
+        selected_date, selected_end_date, max_date
+    )
     return render_template(
         'hr_attendance.html',
         staff_list=register['staff'],
@@ -10964,8 +10992,15 @@ def api_mark_attendance():
     staff_id = payload.get('staff_id')
     if not is_valid_iso_date(date_value or ''):
         return {'error': 'Date must use YYYY-MM-DD format.'}, 400
-    if date_value > datetime.now().strftime('%Y-%m-%d'):
-        return {'error': 'Attendance cannot be recorded for a future date.'}, 400
+    max_date = attendance_recording_max_date(session.get('role'))
+    if date_value > max_date:
+        message = (
+            'Administrators can only record attendance through the end of '
+            'the current month.'
+            if session.get('role') == 'admin'
+            else 'Attendance cannot be recorded for a future date.'
+        )
+        return {'error': message}, 400
     staff = db.session.get(Staff, staff_id) if staff_id else None
     if not staff:
         return {'error': 'Staff member not found.'}, 404

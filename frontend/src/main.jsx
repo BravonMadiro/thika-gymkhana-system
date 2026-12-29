@@ -134,6 +134,7 @@ function App() {
   }, [identity?.authenticated]);
 
   useEffect(() => {
+    let cancelled = false;
     const pagePath = new URL(path, window.location.origin).pathname;
     if (identity?.authenticated && (pagePath === '/inventory' || pagePath === '/')) {
       getJson('/api/inventory')
@@ -167,7 +168,12 @@ function App() {
       url = `/api/portal/staff?id=${encodeURIComponent(staffMatch[1])}`;
       if (query.size) url += `&${query.toString()}`;
     }
-    if (url) getJson(url).then(setPortal).catch((loadError) => setError(loadError.message));
+    if (url) {
+      getJson(url)
+        .then((result) => { if (!cancelled) setPortal(result); })
+        .catch((loadError) => { if (!cancelled) setError(loadError.message); });
+    }
+    return () => { cancelled = true; };
   }, [identity, path]);
 
   useEffect(() => {
@@ -284,8 +290,13 @@ function App() {
   const isInventory = currentPath === '/inventory';
   const inventoryView = new URLSearchParams(new URL(path, window.location.origin).search).get('view');
   const nav = (next) => {
-    navigate(next);
-    setPortal(null);
+    const destination = new URL(next, window.location.origin);
+    const nextPath = `${destination.pathname}${destination.search}`;
+    const activePath = `${window.location.pathname}${window.location.search}`;
+    if (nextPath !== activePath) {
+      navigate(nextPath);
+      setPortal(null);
+    }
     setSidebarOpen(false);
   };
   return (
@@ -323,7 +334,7 @@ function App() {
         </div>
         {error && <div className="alert alert-error" role="alert">{error}<button onClick={() => setError('')} aria-label="Dismiss"><X size={16} /></button></div>}
         {notice && <div className="alert alert-success" role="status">{notice}<button onClick={() => setNotice('')} aria-label="Dismiss"><X size={16} /></button></div>}
-        <div className="page-transition" key={currentPath}>
+        <div className="page-transition">
           {isInventory
             ? <InventoryPage data={inventory} role={identity.role} onSubmit={submitForm} view={inventoryView} />
             : <PortalRouter path={currentPath} portal={portal} summary={summary} role={identity.role} user={identity.user} navigate={nav} onSubmit={submitForm} />}
@@ -2166,8 +2177,11 @@ function AttendancePage({ data, navigate, onSubmit }) {
                                 <button
                                   type="button"
                                   className={cellClasses.join(' ')}
+                                  disabled={day.date > (monthData.max_date || todayIso)}
                                   onClick={() => setEditingCell({ date: day.date, staff, record: entry })}
-                                  title={entry
+                                  title={day.date > (monthData.max_date || todayIso)
+                                    ? 'Future dates can only be marked by an administrator within the current month'
+                                    : entry
                                     ? `${ATTENDANCE_STATUS_LABELS[entry.status] || entry.status} · ${hoursValue.toFixed(2)} h${entry.notes ? ` · ${entry.notes}` : ''}`
                                     : `Mark attendance for ${staff.name} on ${day.date}`}
                                 >

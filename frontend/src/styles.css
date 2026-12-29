@@ -916,6 +916,7 @@ td.num>small{white-space:normal;line-height:1.35}
 .payment-history p{margin:5px 0;max-width:210px;font-size:var(--fs-small);color:var(--slate)}
 .payment-history a{color:var(--royal);font-weight:600}
 .loading{min-height:100vh;display:grid;place-items:center;color:var(--slate);font-size:var(--fs-body)}
+.workspace .loading{min-height:360px}
 
 /* ---------- loading skeleton ---------- */
 html.inventory-boot,html.inventory-boot body{background:var(--chalk)}
