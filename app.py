@@ -24,6 +24,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from urllib.parse import urlparse
 from xml.sax.saxutils import escape
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.utils import secure_filename
 from werkzeug.security import check_password_hash, generate_password_hash
 from openpyxl import Workbook, load_workbook
@@ -31,6 +32,8 @@ from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
 app = Flask(__name__)
+if os.environ.get('TRUST_PROXY_HEADERS', '0').lower() in {'1', 'true', 'yes'}:
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_host=1, x_proto=1)
 configured_secret_key = os.environ.get('FLASK_SECRET_KEY')
 if os.environ.get('APP_ENV', 'development').lower() == 'production' and not configured_secret_key:
     raise RuntimeError("FLASK_SECRET_KEY must be configured in production.")
@@ -84,6 +87,17 @@ def enforce_security_and_session_state():
         origin = request.headers.get('Origin')
         if origin is not None:
             if origin == 'null' or not is_same_origin(origin):
+                app.logger.warning(
+                    'Rejected cross-origin request: method=%s path=%s '
+                    'origin=%s host_url=%s forwarded_host=%s '
+                    'forwarded_proto=%s',
+                    request.method,
+                    request.path,
+                    origin,
+                    request.host_url,
+                    request.headers.get('X-Forwarded-Host'),
+                    request.headers.get('X-Forwarded-Proto')
+                )
                 abort(403)
         else:
             referer = request.headers.get('Referer')
@@ -1653,8 +1667,6 @@ def init_db():
                 db.session.add(admin_user)
                 db.session.commit()
 
-init_db()
-
 def generate_prefixed_id(doc_type, category_name=None, existing_records=None):
     doc_type_upper = doc_type.upper().strip()
 
@@ -1814,6 +1826,9 @@ def backup_sqlite_database(label='backup'):
     except OSError:
         pass
     return destination
+
+
+init_db()
 
 
 def receipt_filename_is_safe(filename):

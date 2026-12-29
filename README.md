@@ -31,6 +31,16 @@ Set `SESSION_COOKIE_SECURE=1` when the app is served over HTTPS.
 The development server runs without the debugger by default. Enable it
 explicitly for local development with `FLASK_DEBUG=1 .venv/bin/python app.py`.
 
+To test through a single trusted local reverse proxy such as ngrok, enable
+forwarded host and protocol handling when starting Flask:
+
+```bash
+TRUST_PROXY_HEADERS=1 .venv/bin/python app.py
+```
+
+Then start the tunnel in another terminal with `ngrok http 5000`. Keep the
+setting off unless requests reach the app through that trusted proxy.
+
 Payment receipts are stored in `instance/uploads/` and can only be downloaded
 through the authenticated receipt route. Before automatic schema migrations and
 before clearing operational data, the SQLite database is backed up under

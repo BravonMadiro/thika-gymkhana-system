@@ -6,6 +6,7 @@ import unittest
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 os.environ['DATABASE_URL'] = 'sqlite://'
 
@@ -122,6 +123,52 @@ class SecurityHardeningTests(unittest.TestCase):
             self.assertIsNotNone(app_module.db.session.get(
                 app_module.Service, 'Blocked Cross Origin Service'
             ))
+
+    def test_https_origin_matches_when_forwarded_host_and_protocol_are_trusted(self):
+        original_wsgi_app = self.app.wsgi_app
+        self.app.wsgi_app = ProxyFix(
+            original_wsgi_app, x_host=1, x_proto=1
+        )
+        try:
+            response = self.app.test_client().post(
+                '/login',
+                json={'username': 'missing-user', 'password': 'invalid'},
+                base_url='http://localhost:5000',
+                headers={
+                    'Origin': 'https://tunnel.example',
+                    'X-Forwarded-Host': 'tunnel.example',
+                    'X-Forwarded-Proto': 'https'
+                }
+            )
+        finally:
+            self.app.wsgi_app = original_wsgi_app
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.get_json()['error'],
+                         'Invalid username or password.')
+
+    def test_database_migration_can_create_pre_migration_backup(self):
+        with self.app.app_context(), app_module.db.engine.begin() as connection:
+            connection.exec_driver_sql(
+                'ALTER TABLE users DROP COLUMN is_active'
+            )
+
+        with patch.object(
+            app_module,
+            'backup_sqlite_database',
+            wraps=app_module.backup_sqlite_database
+        ) as backup:
+            app_module.init_db()
+
+        backup.assert_called_once_with('before-migration')
+        with self.app.app_context():
+            columns = {
+                column['name']
+                for column in app_module.inspect(
+                    app_module.db.engine
+                ).get_columns('users')
+            }
+        self.assertIn('is_active', columns)
 
     def test_login_session_revalidates_role_password_and_deleted_user(self):
         client = self.app.test_client()

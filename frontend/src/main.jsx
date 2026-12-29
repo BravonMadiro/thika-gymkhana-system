@@ -21,6 +21,15 @@ const formatQty = (value) => {
 };
 const plural = (count, singular, pluralForm) => `${count} ${Number(count) === 1 ? singular : pluralForm || `${singular}s`}`;
 
+async function readJson(response, url) {
+  try {
+    return await response.json();
+  } catch {
+    const contentType = response.headers.get('content-type') || 'unknown content type';
+    throw new Error(`${url} returned invalid JSON (HTTP ${response.status}, ${contentType}).`);
+  }
+}
+
 async function getJson(url) {
   const response = await fetch(url, { credentials: 'same-origin' });
   if (!response.ok) {
@@ -29,7 +38,7 @@ async function getJson(url) {
     error.body = body;
     throw error;
   }
-  return response.json();
+  return readJson(response, url);
 }
 
 function confirmDialog({ title = 'Are you sure?', message = '', confirmLabel = 'Confirm', destructive = false } = {}) {
@@ -193,7 +202,7 @@ function App() {
         credentials: 'same-origin',
         body: JSON.stringify(Object.fromEntries(fields.entries()))
       });
-      const result = await response.json();
+      const result = await readJson(response, '/login');
       if (!response.ok) throw new Error(result.error || 'Unable to sign in.');
       setIdentity(result);
       setSummary(null);
